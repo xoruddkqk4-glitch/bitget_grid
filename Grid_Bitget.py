@@ -400,17 +400,34 @@ MA_CACHE_SECONDS = 30       # 일봉 캐시 30초
 MA_4H_CACHE_SECONDS = 15    # 4시간봉 캐시 15초
 MA_1H_CACHE_SECONDS = 15    # 1시간봉 캐시 15초
 
-# 📌 TREND_RIDING_SELL_MODE = "STAGE1_ONLY"
-# - 추세 라이딩(상태 2) 중 매도 허용 범위를 결정합니다.
-# - "STAGE1_ONLY" (기본값/권장):
+# 📌 TREND_RIDING_SELL_MODE = "PROFIT_RATIO"
+# - 추세 라이딩(상태 2) 중 매도 허용 범위 및 보존선 상향 방식을 결정합니다.
+# - "PROFIT_RATIO" (기본값/권장 — 수익 비례 보존선):
+#     고점이 +RIDING_PROFIT_LOCK_ACTIVATE_PCT(1.5%) 이상 도달 시
+#     매도 기준선을 max(TRAIL_STAGE1_PCT, 최고수익률 * RIDING_PROFIT_LOCK_RATIO)로 연속 상향 잠금.
+#     (1.5% 미만 구간은 기본 +0.7% 보존선 유지)
+# - "STEP_LOCK" (계단식 순차 상향):
+#     고점이 (k * RIDING_STEP_UNIT_PCT + RIDING_STEP_BUFFER_PCT)% 이상 도달할 때마다
+#     매도 기준선을 (k * RIDING_STEP_UNIT_PCT)%로 계단식 상향 잠금 (미달 시 +0.7% 유지).
+# - "STAGE1_ONLY":
 #     우상향 중인 차수는 홀딩하되, 수익률이 +TRAIL_STAGE1_PCT(0.7%) 이상 도달 후
-#     그 이하로 반락하는 차수만 '이익 보존 매도' 실행.
+#     그 이하로 반락하는 차수만 고정 '이익 보존 매도' 실행.
 # - "OFF":
 #     상승 추세 라이딩 중에는 매도 100% 전면 금지 (0.7% 이하로 내려가도 홀딩 유지).
 #     추세 라이딩이 종료되면 TREND_RIDING_EXIT_SELL_MODE 설정에 따라 해당 시점 기준으로 매도 여부를 확인합니다.
 # - "ALL":
 #     1단계(0.7% 보존선) 및 2단계(0.9% 이상 도달 후 고점 대비 -0.2%p 하락) 모두 매도 허용.
-TREND_RIDING_SELL_MODE = "STAGE1_ONLY"  # "OFF" | "STAGE1_ONLY" | "ALL"
+TREND_RIDING_SELL_MODE = "PROFIT_RATIO"  # "PROFIT_RATIO" | "STEP_LOCK" | "STAGE1_ONLY" | "ALL" | "OFF"
+
+# --- 추세 라이딩 동적 보존 매도선 세부 설정 ---
+# [1] PROFIT_RATIO (수익 비례 보존식)
+RIDING_PROFIT_LOCK_ACTIVATE_PCT = 1.5    # 고점 +1.5% 이상 도달 시 수익 비례 보존선 가동
+RIDING_PROFIT_LOCK_RATIO = 0.70          # 최고수익률의 70% 수준을 보존 매도선으로 잠금 (예: +7.27% → +5.09%)
+
+# [2] STEP_LOCK (계단식 순차 상향 — TREND_RIDING_SELL_MODE = "STEP_LOCK" 전환 시 적용)
+# 예: 단위 2.0%, 버퍼 0.4%p → +2.4% 도달 시 2.0% 잠금, +4.4% 도달 시 4.0% 잠금, +6.4% 도달 시 6.0% 잠금
+RIDING_STEP_UNIT_PCT = 2.0               # 계단 단위 (%)
+RIDING_STEP_BUFFER_PCT = 0.4             # 계단 안착 버퍼 (%p)
 
 # 📌 TREND_RIDING_EXIT_SELL_MODE = "IMMEDIATE"
 # - 추세 라이딩 종료(5MA -0.5% 동시 이탈) 시점에 보유 차수들의 매도 처리 방식을 결정합니다.
@@ -1379,9 +1396,50 @@ def 잔고부족_최근기록_여부(Ticker: str, 차수: int, cooldown_sec: int
         pass
     return False
 
+def 라이딩_보존매도선_계산(최고수익률: float, mode: Optional[str] = None) -> Tuple[float, str]:
+    """
+    추세 라이딩 중 차수의 최고수익률과 모드에 따라 동적 이익 보존 매도선(%) 및 라벨 반환.
+    - "PROFIT_RATIO": 고점 >= 1.5% 시 max(0.7%, 고점 * 0.70), 미만 시 0.7%
+    - "STEP_LOCK": 고점 >= (k * 2.0% + 0.4%) 시 (k * 2.0)% 잠금, 미만 시 0.7%
+    - "STAGE1_ONLY": 고정 +0.7%
+    - "ALL": 일반 2단계 트레일링(+0.9% 이상 시 고점 - 0.2%)
+    - "OFF": 매도 금지(0.0, "")
+    """
+    eff_mode = str(mode or TREND_RIDING_SELL_MODE or "STAGE1_ONLY").upper().strip()
+    peak = float(최고수익률 or 0.0)
+    stage1 = float(TRAIL_STAGE1_PCT)
+
+    if eff_mode == "OFF" or peak < stage1:
+        return 0.0, ""
+
+    if eff_mode == "PROFIT_RATIO":
+        if peak >= float(RIDING_PROFIT_LOCK_ACTIVATE_PCT):
+            floor_pct = max(stage1, round(peak * float(RIDING_PROFIT_LOCK_RATIO), 4))
+            ratio_pct = int(round(float(RIDING_PROFIT_LOCK_RATIO) * 100))
+            return floor_pct, f"라이딩-비례보존({ratio_pct}%)"
+        return stage1, "1차-라이딩보존"
+
+    if eff_mode == "STEP_LOCK":
+        unit = max(0.1, float(RIDING_STEP_UNIT_PCT))
+        buf = max(0.0, float(RIDING_STEP_BUFFER_PCT))
+        if peak >= (unit + buf):
+            step_k = int((peak - buf + 1e-9) // unit)
+            if step_k >= 1:
+                floor_pct = max(stage1, round(step_k * unit, 4))
+                return floor_pct, f"라이딩-{step_k}단보존({floor_pct:g}%)"
+        return stage1, "1차-라이딩보존"
+
+    if eff_mode == "ALL":
+        if peak >= float(TRAIL_STAGE2_PCT):
+            return round(peak - float(TRAIL_DISTANCE_PCT), 4), "2차"
+        return stage1, "1차"
+
+    return stage1, "1차-라이딩보존"
+
+
 def _그리드_열린차수_스냅샷(Ticker: str) -> Optional[List[Dict[str, Any]]]:
     """
-    엑셀 원장의 미청산(매도날짜 없음) 행을 [{level, price, qty, time}] 로 변환.
+    엑셀 원장의 미청산(매도날짜 없음) 행을 [{level, price, qty, time, peak_pct, riding_floor_pct, ...}] 로 변환.
     대시보드가 보유 차수를 '체결 로그 재구성' 대신 이 스냅샷 기준으로 표시한다.
     읽기에 실패하면 None (서버는 기존 체결 기반 재구성으로 폴백).
     """
@@ -1392,11 +1450,23 @@ def _그리드_열린차수_스냅샷(Ticker: str) -> Optional[List[Dict[str, An
         for _, r in open_df.sort_values(by=["차수"]).iterrows():
             buy_time = r.get("매수날짜")
             time_str = buy_time.strftime("%Y-%m-%d %H:%M:%S") if pd.notna(buy_time) else ""
+            entry_px = float(r["매수가"])
+            raw_peak = r.get("최고수익률")
+            try:
+                peak_val = float(raw_peak) if raw_peak is not None and pd.notna(raw_peak) else 0.0
+            except (TypeError, ValueError):
+                peak_val = 0.0
+            floor_pct, floor_tag = 라이딩_보존매도선_계산(peak_val, TREND_RIDING_SELL_MODE)
+            floor_px = round(entry_px * (1.0 + floor_pct / 100.0), 6) if (entry_px > 0 and floor_pct > 0) else 0.0
             lots.append({
                 "level": int(r["차수"]),
-                "price": round(float(r["매수가"]), 6),
+                "price": round(entry_px, 6),
                 "qty": round(float(r["매수수량"]), 6),
                 "time": time_str,
+                "peak_pct": round(peak_val, 4),
+                "riding_floor_pct": round(floor_pct, 4),
+                "riding_floor_price": floor_px,
+                "riding_floor_tag": floor_tag,
             })
         return lots
     except Exception as e:
@@ -1533,7 +1603,12 @@ def 봇_상태_동기화(Ticker: str):
                 "ma_4h_prev": round(float(ma_1h_prev), 4),
                 "is_ma_rising": bool(rising_1h),
                 "exit_line": exit_line,
-                "buffer_pct": float(TREND_EXIT_BUFFER_PCT)
+                "buffer_pct": float(TREND_EXIT_BUFFER_PCT),
+                "sell_mode": TREND_RIDING_SELL_MODE,
+                "profit_lock_activate_pct": float(RIDING_PROFIT_LOCK_ACTIVATE_PCT),
+                "profit_lock_ratio": float(RIDING_PROFIT_LOCK_RATIO),
+                "step_unit_pct": float(RIDING_STEP_UNIT_PCT),
+                "step_buffer_pct": float(RIDING_STEP_BUFFER_PCT),
             }
         }
         open_lots = _그리드_열린차수_스냅샷(Ticker)
@@ -3908,6 +3983,11 @@ def 매수실행(Ticker: str, 현재가: float):
 # ===============================
 # 매도 실행 함수
 # ===============================
+_last_riding_peak_sync: Dict[str, float] = {}
+_processed_manual_cmd_ids: Dict[str, float] = {}
+_pending_manual_cmds_by_ticker: Dict[str, List[Dict[str, Any]]] = {}
+
+
 def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_riding: bool = False) -> bool:
     """
     그리드 매도 로직
@@ -3916,9 +3996,11 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
       · 2단계 (+TRAIL_STAGE2_PCT 이상): 고점 대비 TRAIL_DISTANCE_PCT 하락 시 청산
     - TRAILING_ENABLE=False: 매도간격 고정 목표가 청산
     - riding_mode: 추세 라이딩 중 매도 제어 모드
-      · None     : 일반 그리드 모드 (TRAILING_ENABLE 기준 그대로 적용)
-      · "STAGE1_ONLY": 라이딩 중, 최고수익률이 +0.7% 이상 찍은 차수가 +0.7% 이하로 하회 시에만 매도
-      · "ALL"    : 라이딩 중, 1단계(0.7%) + 2단계(고점-0.2%) 모두 허용
+      · None          : 일반 그리드 모드 (TRAILING_ENABLE 기준 그대로 적용)
+      · "PROFIT_RATIO": 라이딩 중 고점 +1.5% 이상 시 max(+0.7%, 고점 × 70%) 동적 보존 매도선 적용
+      · "STEP_LOCK"   : 라이딩 중 2.0% 단위(+0.4%p 버퍼) 계단식 상향 보존 매도선 적용
+      · "STAGE1_ONLY" : 라이딩 중, 최고수익률이 +0.7% 이상 찍은 차수가 +0.7% 이하로 하회 시에만 매도
+      · "ALL"         : 라이딩 중, 1단계(0.7%) + 2단계(고점-0.2%) 모두 허용
     - exit_riding: 추세 라이딩 방금 종료(방금_꺾임=True) 시점 여부
       · True 일 때: 이전 고점 기록(최고수익률)을 종료 시점(현재가) 수익률로 재설정한 뒤,
         TREND_RIDING_EXIT_SELL_MODE에 따라 처리:
@@ -3943,6 +4025,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
     title_symbol = Ticker.split('/')[0]
     매도발생 = False
     미저장_고점변경 = False
+    보존단계_상향됨 = False
 
     누적_추적기 = 직전누적실현손익(df)
 
@@ -3964,14 +4047,18 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
         except (TypeError, ValueError, KeyError):
             기존고점 = 0.0
 
+        기존보존선, 기존보존태그 = 라이딩_보존매도선_계산(기존고점, TREND_RIDING_SELL_MODE)
+        이전보존선, _ = 라이딩_보존매도선_계산(기존고점, riding_mode or TREND_RIDING_SELL_MODE)
+
         # 경계 틱 안전장치: 라이딩 중 +0.7%(TRAIL_STAGE1_PCT) 이상 도달했던 차수가
-        # 1시간봉 5MA 이탈(exit_riding=True)과 동시에 +0.7% 이하로 내려앉은 경우,
-        # 고점 초기화로 인해 보존 매도가 누락되지 않도록 기존 고점을 유지하고 즉시 보존 매도 트리거
+        # 1시간봉 5MA 이탈(exit_riding=True)과 동시에 동적 보존선(또는 +0.7%) 이하로 내려앉은 경우,
+        # 고점 초기화로 인해 보존 매도가 누락되지 않도록 기존 고점의 보존선을 유지하고 즉시 보존 매도 트리거
         경계틱_보존매도 = (
             exit_riding
-            and TREND_RIDING_SELL_MODE in ("STAGE1_ONLY", "ALL")
+            and TREND_RIDING_SELL_MODE in ("PROFIT_RATIO", "STEP_LOCK", "STAGE1_ONLY", "ALL")
             and 기존고점 >= TRAIL_STAGE1_PCT
-            and 현재수익률 <= TRAIL_STAGE1_PCT
+            and 기존보존선 > 0
+            and 현재수익률 <= 기존보존선
         )
 
         if exit_riding and not 경계틱_보존매도:
@@ -3985,18 +4072,24 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             if 최고수익률 != 기존고점:
                 df.at[idx, "최고수익률"] = round(최고수익률, 4)
                 미저장_고점변경 = True
+                if riding_mode in ("PROFIT_RATIO", "STEP_LOCK", "STAGE1_ONLY"):
+                    신규보존선, _ = 라이딩_보존매도선_계산(최고수익률, riding_mode)
+                    if round(신규보존선, 4) > round(이전보존선, 4):
+                        보존단계_상향됨 = True
 
         매도조건 = False
         트레일매도선 = 0.0
         트레일단계 = 0
         라이딩_보존매도 = False  # 라이딩 중 이익 보존 매도 여부 플래그
+        라이딩_보존태그 = ""     # 라이딩 보존 단계 라벨
         라이딩종료_즉시매도 = False  # 추세 라이딩 종료 시점 +0.7% 이상 즉시 매도 플래그
         if TRAILING_ENABLE:
             if 경계틱_보존매도:
-                트레일단계 = 1
-                트레일매도선 = TRAIL_STAGE1_PCT
+                트레일단계 = 2 if 기존고점 >= TRAIL_STAGE2_PCT else 1
+                트레일매도선 = 기존보존선
                 매도조건 = True
                 라이딩_보존매도 = True
+                라이딩_보존태그 = 기존보존태그 or "1차-라이딩보존"
             elif exit_riding and TREND_RIDING_EXIT_SELL_MODE == "IMMEDIATE":
                 # IMMEDIATE 모드: 추세 라이딩 종료 시점에 현재 수익률이 +0.7%(TRAIL_STAGE1_PCT) 이상이면 즉시 익절 매도
                 if 현재수익률 >= TRAIL_STAGE1_PCT:
@@ -4004,27 +4097,25 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
                     트레일매도선 = TRAIL_STAGE1_PCT
                     매도조건 = True
                     라이딩종료_즉시매도 = True
+            elif riding_mode in ("PROFIT_RATIO", "STEP_LOCK", "STAGE1_ONLY"):
+                if 최고수익률 >= TRAIL_STAGE1_PCT:
+                    보존선, 보존태그 = 라이딩_보존매도선_계산(최고수익률, riding_mode)
+                    트레일단계 = 2 if 최고수익률 >= TRAIL_STAGE2_PCT else 1
+                    트레일매도선 = 보존선
+                    매도조건 = (보존선 > 0 and 현재수익률 <= 보존선)
+                    if 매도조건:
+                        라이딩_보존매도 = True
+                        라이딩_보존태그 = 보존태그 or "1차-라이딩보존"
             elif 최고수익률 >= TRAIL_STAGE2_PCT:
                 # 2단계: 0.9% 이상 도달 후 다이내믹 트레일링 (고점 - 0.2%)
                 트레일단계 = 2
                 트레일매도선 = 최고수익률 - TRAIL_DISTANCE_PCT
-                if riding_mode == "STAGE1_ONLY":
-                    # 라이딩 STAGE1_ONLY: 2단계 고점 트레일링은 홀딩하되,
-                    # 최소 이익 보존선(+0.7%) 아래로 내려오면 이익 반납 방지 매도
-                    매도조건 = (현재수익률 <= TRAIL_STAGE1_PCT)
-                    if 매도조건:
-                        라이딩_보존매도 = True
-                        트레일매도선 = TRAIL_STAGE1_PCT  # 보존선 기준으로 표기
-                else:
-                    # 일반 모드(None) 또는 ALL 모드: 기존 2단계 다이내믹 트레일링
-                    매도조건 = (현재수익률 <= 트레일매도선)
+                매도조건 = (현재수익률 <= 트레일매도선)
             elif 최고수익률 >= TRAIL_STAGE1_PCT:
                 # 1단계: 0.7% 이상 도달 후 1차 이익 보존선 (0.7% 하회 시 매도)
                 트레일단계 = 1
                 트레일매도선 = TRAIL_STAGE1_PCT
                 매도조건 = (현재수익률 <= 트레일매도선)
-                if riding_mode == "STAGE1_ONLY" and 매도조건:
-                    라이딩_보존매도 = True
         else:
             목표가 = 매수가 * (1 + float(config["매도간격"]) / 100.0)
             매도조건 = 현재가 >= 목표가
@@ -4072,7 +4163,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             if 라이딩종료_즉시매도:
                 단계_태그 = "라이딩종료-즉시익절"
             elif 라이딩_보존매도:
-                단계_태그 = "1차-라이딩보존"
+                단계_태그 = 라이딩_보존태그 or "1차-라이딩보존"
             elif 트레일단계 > 0:
                 단계_태그 = f"{트레일단계}차"
             else:
@@ -4082,6 +4173,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
                 f"매도선`{트레일매도선:.4f}%` / 청산시`{현재수익률:.4f}%`\n"
             )
         else:
+            단계_태그 = "고정목표"
             트레일라인 = (
                 f"🎯 *고정 목표가*: `{매수가 * (1 + float(config['매도간격']) / 100.0):.6f} USDT`\n"
             )
@@ -4134,17 +4226,18 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             fee=수수료,
             pnl=실현손익,
             pnl_pct=수익률,
-            note=f"트레일링 익절 완료 (고점 {최고수익률:+.2f}%) | 미실현:{미실현_val:+.4f} | 사이클:{사이클_val:+.4f} ({회차_val}회차)"
+            note=f"{단계_태그} 익절 완료 (고점 {최고수익률:+.2f}%, 기준 {트레일매도선:+.2f}%) | 미실현:{미실현_val:+.4f} | 사이클:{사이클_val:+.4f} ({회차_val}회차)"
         )
         봇_상태_동기화(Ticker)  # 보유 차수 스냅샷(open_lots) 갱신
 
         print(
-            f"💸 매도 완료 - {Ticker} 차수 {차수} | "
+            f"💸 매도 완료 - {Ticker} 차수 {차수} [{단계_태그}] | "
             f"체결가 {실제체결가:.{PRICE_LOG_DECIMALS}f} "
             f"(시장가 {현재가:.{PRICE_LOG_DECIMALS}f}, 슬리피지 {매도슬리피지:+.4f}%) | "
             f"손익 {실현손익:+.4f} USDT | "
             f"수익률 {수익률:+.4f}% | "
             f"고점 {최고수익률:+.4f}% | "
+            f"기준 {트레일매도선:+.4f}% | "
             f"누적 {현재누적손익:+.4f}",
             flush=True
         )
@@ -4169,6 +4262,9 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
 
     if 미저장_고점변경:
         매매기록저장(df, file_name)
+        if riding_mode and (보존단계_상향됨 or (time.time() - _last_riding_peak_sync.get(Ticker, 0.0) >= 15.0)):
+            _last_riding_peak_sync[Ticker] = time.time()
+            봇_상태_동기화(Ticker)
 
     if 청산된_포지션수 >= 2:
         평균수익률 = 총수익률합 / 청산된_포지션수
@@ -4181,6 +4277,347 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
         )
 
     return 매도발생
+
+
+def _manual_sell_file_path(Ticker: str) -> str:
+    safe = Ticker.replace("/", "_").replace(":", "_")
+    base_dir = "/var/autobot/bitget_grid" if os.path.exists("/var/autobot/bitget_grid") else "."
+    return os.path.join(base_dir, f".{safe}_manual_sell.json")
+
+
+def _drain_manual_commands_for_ticker(Ticker: str) -> List[Dict[str, Any]]:
+    """원격 시트 명령 큐와 로컬 JSON 파일 트리거에서 현재 종목용 수동 명령을 수집."""
+    if sheet_logger is not None:
+        try:
+            for cmd in sheet_logger.pop_commands():
+                if not isinstance(cmd, dict):
+                    continue
+                cmd_sym = str(cmd.get("symbol") or "").strip()
+                target_t = cmd_sym if cmd_sym in trade_config else (Ticker if not cmd_sym or len(종목코드목록) == 1 else "")
+                if target_t:
+                    _pending_manual_cmds_by_ticker.setdefault(target_t, []).append(cmd)
+                else:
+                    cid = str(cmd.get("cmd_id") or "")
+                    if cid:
+                        sheet_logger.ack_command(cid, "REJECTED", f"요청 종목({cmd_sym})을 이 봇에서 찾을 수 없습니다.")
+        except Exception as e:
+            print(f"[수동 매도 큐 조회 오류] {e}")
+
+    cmds = _pending_manual_cmds_by_ticker.pop(Ticker, [])
+
+    local_path = _manual_sell_file_path(Ticker)
+    if os.path.exists(local_path):
+        try:
+            with open(local_path, "r", encoding="utf-8") as f:
+                raw_local = json.load(f)
+            os.remove(local_path)
+            if isinstance(raw_local, list):
+                cmds.extend([x for x in raw_local if isinstance(x, dict)])
+            elif isinstance(raw_local, dict):
+                cmds.append(raw_local)
+        except Exception as e:
+            print(f"[로컬 수동 매도 파일 처리 오류] {e}")
+            try:
+                os.remove(local_path)
+            except Exception:
+                pass
+
+    return cmds
+
+
+def _ack_manual_cmd(cmd_id: str, status: str, message: str, result: Optional[Dict[str, Any]] = None) -> None:
+    if sheet_logger is not None and cmd_id and not cmd_id.startswith("local-"):
+        sheet_logger.ack_command(cmd_id, status, message, result=result)
+
+
+def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: bool) -> bool:
+    """
+    대시보드(또는 로컬 트리거)에서 요청한 '추세 라이딩 홀딩 차수 수동 익절' 명령을
+    main_loop 단일 스레드 컨텍스트에서 4중 안전 검증 후 실행합니다.
+
+    4중 안전 가드:
+      1) 명령 유효기간(TTL 60초) 이내인지 확인
+      2) 현재 추세 라이딩 상태(라이딩_중 == True)인지 확인
+      3) 요청 차수가 엑셀 원장상 미청산(매도날짜 없음) 보유 중인지 확인 (중복 cmd_id 차단 포함)
+      4) 체결 직전 평가 수익률이 +TRAIL_STAGE1_PCT(+0.7%) 이상인지 확인
+    """
+    if 현재가 <= 0:
+        return False
+
+    cmds = _drain_manual_commands_for_ticker(Ticker)
+    if not cmds:
+        return False
+
+    file_name = trade_config[Ticker]["file_name"]
+    title_symbol = Ticker.split('/')[0]
+    수수료율 = float(trade_config[Ticker]["수수료율"])
+    수동매도발생 = False
+    now_sec = time.time()
+
+    if len(_processed_manual_cmd_ids) > 200:
+        cutoff = now_sec - 600.0
+        for k in [k for k, ts in _processed_manual_cmd_ids.items() if ts < cutoff]:
+            _processed_manual_cmd_ids.pop(k, None)
+
+    for cmd in cmds:
+        cmd_id = str(cmd.get("cmd_id") or f"local-{int(now_sec * 1000)}").strip()
+        if cmd_id in _processed_manual_cmd_ids:
+            continue
+        _processed_manual_cmd_ids[cmd_id] = now_sec
+
+        action_name = str(cmd.get("action") or "MANUAL_SELL_RIDING").upper().strip()
+        if action_name not in ("MANUAL_SELL_RIDING", "MANUAL_SELL"):
+            continue
+
+        # ── 가드 1: 명령 TTL(60초) 초과 검사 ──
+        now_ms = int(time.time() * 1000)
+        exp_ms = int(cmd.get("expires_at_ms") or 0)
+        crt_ms = int(cmd.get("created_at_ms") or 0)
+        if (exp_ms > 0 and now_ms > exp_ms) or (exp_ms <= 0 and crt_ms > 0 and (now_ms - crt_ms) > 60000):
+            err_msg = "수동 매도 요청 유효시간(60초)이 만료되어 자동 취소되었습니다."
+            print(f"⏱️ [수동매도 만료] {Ticker} | {cmd_id} | {err_msg}", flush=True)
+            _ack_manual_cmd(cmd_id, "EXPIRED", err_msg)
+            continue
+
+        # ── 가드 2: 추세 라이딩 활성 상태 검사 ──
+        if not 라이딩_중:
+            err_msg = "현재 추세 라이딩(1시간봉 5MA 상승 홀딩) 상태가 아니므로 수동 매도가 거부되었습니다."
+            print(f"🛡️ [수동매도 거부] {Ticker} | {cmd_id} | {err_msg}", flush=True)
+            _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
+            continue
+
+        df = 매매기록불러오기(file_name)
+        미청산 = df[df["매도날짜"].isnull()]
+        if 미청산.empty:
+            err_msg = "현재 미청산 보유 중인 차수가 없습니다."
+            _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
+            continue
+
+        # ── 가드 3 & 4: 대상 차수 & +0.7% 이상 수익 중인지 검사 ──
+        scope = str(cmd.get("scope") or "").upper().strip()
+        raw_levels = cmd.get("levels")
+        is_all_riding = (scope == "ALL_RIDING") or (str(raw_levels).upper() == "ALL_RIDING")
+
+        eligible_rows: List[Tuple[Any, Any, float, float]] = []
+        if is_all_riding:
+            for idx, row in 미청산.sort_values(by=["차수"], ascending=False).iterrows():
+                매수가 = float(row["매수가"])
+                if 매수가 <= 0:
+                    continue
+                현재수익률 = (현재가 / 매수가 - 1.0) * 100.0
+                if 현재수익률 >= float(TRAIL_STAGE1_PCT):
+                    eligible_rows.append((idx, row, 매수가, 현재수익률))
+            if not eligible_rows:
+                err_msg = f"현재 수익률 +{TRAIL_STAGE1_PCT}% 이상인 라이딩 홀딩 차수가 없습니다."
+                _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
+                continue
+        else:
+            lvl_list = raw_levels if isinstance(raw_levels, list) else [raw_levels]
+            req_set = set()
+            for x in lvl_list:
+                try:
+                    n = int(str(x).replace("차", "").strip())
+                    if n > 0:
+                        req_set.add(n)
+                except (TypeError, ValueError):
+                    pass
+            if not req_set:
+                _ack_manual_cmd(cmd_id, "REJECTED", "유효한 차수 번호가 전달되지 않았습니다.")
+                continue
+
+            level_ints = pd.to_numeric(미청산["차수"], errors="coerce").fillna(-1).astype(int)
+            matched = 미청산[level_ints.isin(req_set)].sort_values(by=["차수"], ascending=False)
+            if matched.empty:
+                err_msg = f"요청 차수({sorted(req_set)})는 이미 청산되었거나 보유 중이 아닙니다."
+                _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
+                continue
+
+            below_levels = []
+            for idx, row in matched.iterrows():
+                차수 = int(row["차수"])
+                매수가 = float(row["매수가"])
+                if 매수가 <= 0:
+                    continue
+                현재수익률 = (현재가 / 매수가 - 1.0) * 100.0
+                if 현재수익률 >= float(TRAIL_STAGE1_PCT):
+                    eligible_rows.append((idx, row, 매수가, 현재수익률))
+                else:
+                    below_levels.append((차수, 현재수익률))
+
+            if not eligible_rows:
+                detail_txt = ", ".join(f"{lv}차({r:+.2f}%)" for lv, r in below_levels)
+                err_msg = f"현재 수익률이 +{TRAIL_STAGE1_PCT}% 미만으로 하락하여 수동 익절이 차단되었습니다: {detail_txt}"
+                print(f"🛡️ [수동매도 차단] {Ticker} | {err_msg}", flush=True)
+                _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
+                continue
+
+        # ── 실제 시장가 매도 실행 (reduceOnly=True) ──
+        누적_추적기 = 직전누적실현손익(df)
+        sold_levels: List[int] = []
+        총실현손익 = 0.0
+        총수익률합 = 0.0
+        총체결수량 = 0.0
+        총매도금액 = 0.0
+        sheet_records: List[Optional[Dict[str, Any]]] = []
+
+        for idx, row, 매수가, 현재수익률 in eligible_rows:
+            차수 = int(row["차수"])
+            매수수량 = float(row["매수수량"])
+            매수금액 = float(row["매수금액"])
+            try:
+                raw_peak = row["최고수익률"] if "최고수익률" in row.index else None
+                기존고점 = float(raw_peak) if raw_peak is not None and pd.notna(raw_peak) else 0.0
+            except (TypeError, ValueError, KeyError):
+                기존고점 = 0.0
+            최고수익률 = max(기존고점, 현재수익률)
+
+            try:
+                order_result = bitgetX.create_market_sell_order(
+                    symbol=Ticker, amount=매수수량, params={"reduceOnly": True}
+                )
+            except Exception as e:
+                print(f"[수동 매도 주문 실패 - 차수 {차수}] {e}", flush=True)
+                continue
+
+            실제체결가, 실제체결수량, 실제체결금액 = 체결가_조회(
+                Ticker, order_result, fallback_price=현재가, fallback_qty=매수수량
+            )
+            매도슬리피지 = 슬리피지_계산(현재가, 실제체결가)
+            매도금액 = 실제체결금액
+            수수료 = 매도금액 * 수수료율
+            실현손익 = 매도금액 - 매수금액 - 수수료
+            수익률 = (실현손익 / 매수금액) * 100.0 if 매수금액 else 0.0
+
+            누적_추적기 += 실현손익
+            현재누적손익 = 누적_추적기
+
+            df.at[idx, "최고수익률"] = round(최고수익률, 4)
+            df.at[idx, "매도날짜"] = 지금()
+            df.at[idx, "매도가"] = 실제체결가
+            df.at[idx, "매도수량"] = 실제체결수량
+            df.at[idx, "매도금액"] = 매도금액
+            df.at[idx, "매도시현재가"] = 현재가
+            df.at[idx, "매도슬리피지%"] = round(매도슬리피지, 4)
+            df.at[idx, "수수료"] = 수수료
+            df.at[idx, "실현손익"] = 실현손익
+            df.at[idx, "수익률"] = 수익률
+            df.at[idx, "누적실현손익"] = 현재누적손익
+            df.at[idx, "청산유형"] = "라이딩수동익절"
+
+            sold_levels.append(차수)
+            총실현손익 += 실현손익
+            총수익률합 += 수익률
+            총체결수량 += 실제체결수량
+            총매도금액 += 매도금액
+
+            sheet_records.append((
+                차수, 실제체결가, 실제체결수량, 수수료, 실현손익, 수익률, 최고수익률
+            ))
+
+            # 쿨링 전 상위 차수 익절 시 잔여 공백 예약 점검
+            try:
+                st = 공백복원_상태로드(Ticker)
+                st_orders = st.get("orders", [])
+                st_prev = float(st.get("prev_price", 0.0))
+                if st_orders and st_prev > 0 and 매수가 >= (st_prev * 0.999):
+                    cleared_n = len(st_orders)
+                    사유 = f"쿨링 전 상위 {차수}차수 수동 익절 ➔ 잔여 예약 {cleared_n}개 자동 클리어"
+                    공백복원_종료_미매도차수_점검(Ticker, 사유=사유, 현재가=현재가)
+            except Exception as e:
+                print(f"⚠️ [수동매도 공백 복원 연동 오류] {e}", flush=True)
+
+        if not sold_levels:
+            _ack_manual_cmd(cmd_id, "REJECTED", "거래소 시장가 매도 주문 실행에 실패했습니다. 봇 로그를 확인하세요.")
+            continue
+
+        매매기록저장(df, file_name)
+        수동매도발생 = True
+
+        미실현_val, _, _, _, 사이클_val = 0.0, 0.0, 0.0, 0.0, 0.0
+        회차_val = 1
+        if TOTAL_PROFIT_TARGET_ENABLE:
+            try:
+                미실현_val, _, _, _, 사이클_val = 총수익_계산(Ticker, 현재가)
+                회차_val = 총수익_사이클회차_조회(Ticker)
+            except Exception as e:
+                print(f"[수동매도 시트전송 - 총수익 계산 실패] {e}")
+
+        if len(sheet_records) == 1:
+            lv, px, qty, fee_v, pnl_v, pct_v, pk_v = sheet_records[0]
+            if sheet_logger is not None:
+                sheet_logger.log_trade(
+                    action="SELL",
+                    symbol=Ticker,
+                    level=f"{lv}차",
+                    price=px,
+                    amount=qty,
+                    fee=fee_v,
+                    pnl=pnl_v,
+                    pnl_pct=pct_v,
+                    event="MANUAL_RIDING_SELL",
+                    note=f"🔥 라이딩 수동 익절 (고점 {pk_v:+.2f}%) | 미실현:{미실현_val:+.4f} | 사이클:{사이클_val:+.4f} ({회차_val}회차)"
+                )
+        else:
+            batch_list = [
+                _그리드_체결레코드(
+                    "SELL", Ticker, lv, px, qty, fee=fee_v, pnl=pnl_v, pnl_pct=pct_v,
+                    note=f"🔥 라이딩 일괄 수동 익절 (고점 {pk_v:+.2f}%) | 미실현:{미실현_val:+.4f} | 사이클:{사이클_val:+.4f} ({회차_val}회차)",
+                    event="MANUAL_RIDING_SELL"
+                )
+                for (lv, px, qty, fee_v, pnl_v, pct_v, pk_v) in sheet_records
+            ]
+            _그리드_체결_일괄전송(batch_list)
+
+        봇_상태_동기화(Ticker)
+
+        sold_levels_sorted = sorted(sold_levels)
+        levels_label = f"{sold_levels_sorted[0]}차" if len(sold_levels_sorted) == 1 else f"{len(sold_levels_sorted)}개 차수 ({', '.join(str(x) + '차' for x in sold_levels_sorted)})"
+        avg_pct = 총수익률합 / len(sold_levels_sorted)
+        avg_fill_px = (총매도금액 / 총체결수량) if 총체결수량 > 0 else 현재가
+
+        손익블록 = ""
+        if TOTAL_PROFIT_TARGET_ENABLE:
+            try:
+                손익블록 = 총수익_텔레그램라인(Ticker, 현재가)
+            except Exception:
+                pass
+        보유금라인 = 보유금_텔레그램라인(Ticker, df)
+
+        try:
+            telegram_alert.SendMessage(
+                f"🔥 *[{title_symbol}_라이딩 수동 익절 완료]*\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"📊 *종목*: `{Ticker}`\n"
+                f"🔢 *청산 차수*: `{levels_label}`\n"
+                f"💵 *시장가 / 평균체결가*: `{현재가:.6f}` / `{avg_fill_px:.6f} USDT`\n"
+                f"📦 *총 체결수량*: `{총체결수량:.6f}` (`{총매도금액:.4f} USDT`)\n"
+                f"✨ *【 실현 손익 】*: *`{총실현손익:+.4f} USDT`* (평균 `{avg_pct:+.4f}%`)\n"
+                f"{손익블록}"
+                f"{보유금라인}"
+                f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"━━━━━━━━━━━━━━━"
+            )
+        except Exception as e:
+            print(f"[수동매도 텔레그램 알림 실패] {e}")
+
+        print(
+            f"🔥 [수동익절 완료] {Ticker} {levels_label} | 평균체결가 {avg_fill_px:.{PRICE_LOG_DECIMALS}f} | "
+            f"총손익 {총실현손익:+.4f} USDT | 평균 {avg_pct:+.4f}%",
+            flush=True
+        )
+        _ack_manual_cmd(
+            cmd_id,
+            "EXECUTED",
+            f"{levels_label} 수동 익절 완료 ({총실현손익:+.2f} USDT)",
+            result={
+                "sold_levels": sold_levels_sorted,
+                "total_pnl": round(총실현손익, 4),
+                "avg_pct": round(avg_pct, 4),
+                "count": len(sold_levels_sorted),
+            }
+        )
+
+    return 수동매도발생
 
 
 # ===============================
@@ -4937,9 +5374,11 @@ def main_loop():
         print(f"   - 총 수익 목표: 비활성화 (TOTAL_PROFIT_TARGET_ENABLE=False)")
     if TREND_RIDING_ENABLE:
         _sell_mode_label = {
-            "STAGE1_ONLY": "0.7% 보존선 하회 시만 매도",
-            "ALL"        : "1단계+2단계 모두 허용",
-            "OFF"        : "100% 홀딩 (모든 매도 금지)",
+            "PROFIT_RATIO": f"고점 +{RIDING_PROFIT_LOCK_ACTIVATE_PCT}% 이상 수익의 {int(round(RIDING_PROFIT_LOCK_RATIO * 100))}% 보존 (미만 +{TRAIL_STAGE1_PCT}%)",
+            "STEP_LOCK"   : f"{RIDING_STEP_UNIT_PCT:g}% 계단 상향 (버퍼 +{RIDING_STEP_BUFFER_PCT:g}%p, 미만 +{TRAIL_STAGE1_PCT}%)",
+            "STAGE1_ONLY" : f"{TRAIL_STAGE1_PCT}% 보존선 하회 시만 매도",
+            "ALL"         : "1단계+2단계 모두 허용",
+            "OFF"         : "100% 홀딩 (모든 매도 금지)",
         }.get(TREND_RIDING_SELL_MODE, TREND_RIDING_SELL_MODE)
         _exit_sell_label = {
             "TRAILING" : f"종료 시점 기준 2단계 트레일링 (+{TRAIL_STAGE1_PCT}% 보존 / +{TRAIL_STAGE2_PCT}% 고점-{TRAIL_DISTANCE_PCT}%)",
@@ -4970,9 +5409,11 @@ def main_loop():
     # 시작 알림
     try:
         _sell_mode_desc = {
-            "STAGE1_ONLY": f"0.7% 보존선 하회 시만 매도 (우상향 홀딩)",
-            "ALL"        : f"1/2단계 트레일링 전체 허용",
-            "OFF"        : f"100% 홀딩 (매도 전면 금지)",
+            "PROFIT_RATIO": f"고점 +{RIDING_PROFIT_LOCK_ACTIVATE_PCT}%↑ 시 수익 {int(round(RIDING_PROFIT_LOCK_RATIO * 100))}% 보존 / 미만 +{TRAIL_STAGE1_PCT}%",
+            "STEP_LOCK"   : f"{RIDING_STEP_UNIT_PCT:g}% 단위 계단 상향 (버퍼 +{RIDING_STEP_BUFFER_PCT:g}%p)",
+            "STAGE1_ONLY" : f"0.7% 보존선 하회 시만 매도 (우상향 홀딩)",
+            "ALL"         : f"1/2단계 트레일링 전체 허용",
+            "OFF"         : f"100% 홀딩 (매도 전면 금지)",
         }.get(TREND_RIDING_SELL_MODE, TREND_RIDING_SELL_MODE)
         _exit_sell_desc = {
             "TRAILING" : f"종료 시점 기준 트레일링 (1차+{TRAIL_STAGE1_PCT}% / 2차+{TRAIL_STAGE2_PCT}% 고점-{TRAIL_DISTANCE_PCT}%)",
@@ -5091,6 +5532,15 @@ def main_loop():
                     if TREND_RIDING_ENABLE:
                         라이딩_중, 방금_꺾임 = 추세라이딩_상태체크(Ticker, 현재가)
 
+                    # 원격 수동 매도 명령 비차단 폴링 요청 및 안전 실행 (라이딩 중 2초 / 평시 30초)
+                    if sheet_logger is not None:
+                        sheet_logger.request_command_poll(interval_sec=2.0 if 라이딩_중 else 30.0)
+                    if 라이딩_수동매도_처리(Ticker, 현재가, 라이딩_중):
+                        더미_가상매도_감시_및_실행(Ticker, 현재가)
+                        if not 총수익청산락_여부(Ticker):
+                            공백복원_예약매수_감시(Ticker, 현재가)
+                        continue
+
                     # 총 수익 모니터링 로그 (선택)
                     if (TOTAL_PROFIT_TARGET_ENABLE
                         and TOTAL_PROFIT_LOG_INTERVAL > 0
@@ -5117,7 +5567,7 @@ def main_loop():
                         # ── 상태 2: [추세 라이딩] ──
                         # TREND_RIDING_SELL_MODE에 따라 일부 매도 허용 여부 제어
                         매도발생 = False
-                        if TREND_RIDING_SELL_MODE in ("STAGE1_ONLY", "ALL"):
+                        if TREND_RIDING_SELL_MODE in ("PROFIT_RATIO", "STEP_LOCK", "STAGE1_ONLY", "ALL"):
                             # 이익 보존선 하회 시 방어 매도 허용
                             매도발생 = 매도실행(Ticker, 현재가, riding_mode=TREND_RIDING_SELL_MODE)
                             더미_가상매도_감시_및_실행(Ticker, 현재가)

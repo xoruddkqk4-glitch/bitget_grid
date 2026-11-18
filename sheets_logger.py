@@ -127,6 +127,9 @@ class SheetsLogger:
         self._file_lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._seen_cmd_ids: Dict[str, float] = {}
         self._pending_state: Optional[Dict[str, Any]] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -134,6 +137,9 @@ class SheetsLogger:
         self._down_until = 0.0
         self._warned_no_url = False
         self._last_sync_flush = 0.0
+        self._poll_requested_at = 0.0
+        self._last_cmd_poll = 0.0
+        self._poll_interval_sec = 0.0
         atexit.register(self._shutdown)
 
     # ------------------------------------------------------------------
@@ -152,6 +158,28 @@ class SheetsLogger:
             self._stop.clear()
             self._thread = threading.Thread(target=self._worker, name=f"SheetsLogger-{self.strategy_name}", daemon=True)
             self._thread.start()
+
+    def _ingest_pending_commands(self, body: Dict[str, Any]) -> None:
+        """서버 응답에 포함된 pending_commands 를 중복 제거 후 내부 큐에 적재."""
+        cmds = body.get("pending_commands") if isinstance(body, dict) else None
+        if not isinstance(cmds, list) or not cmds:
+            return
+        now = time.time()
+        with self._cmd_lock:
+            if len(self._seen_cmd_ids) > 300:
+                cutoff = now - 600.0
+                self._seen_cmd_ids = {k: v for k, v in self._seen_cmd_ids.items() if v >= cutoff}
+                if len(self._seen_cmd_ids) > 300:
+                    for k, _ in sorted(self._seen_cmd_ids.items(), key=lambda kv: kv[1])[:-150]:
+                        self._seen_cmd_ids.pop(k, None)
+            for cmd in cmds:
+                if not isinstance(cmd, dict):
+                    continue
+                cmd_id = str(cmd.get("cmd_id") or "").strip()
+                if not cmd_id or cmd_id in self._seen_cmd_ids:
+                    continue
+                self._seen_cmd_ids[cmd_id] = now
+                self._cmd_q.put(cmd)
 
     def _send(self, item: Dict[str, Any]) -> str:
         """
@@ -182,6 +210,10 @@ class SheetsLogger:
             self._log("시트 응답을 해석할 수 없습니다 (JSON 아님)")
             return "retry"
         if body.get("status") in ("success", "duplicate"):
+            try:
+                self._ingest_pending_commands(body)
+            except Exception as e:
+                self._log(f"명령 큐 파싱 오류 (무시): {e}")
             return "ok"
         msg = str(body.get("message") or "")
         if body.get("retryable") or body.get("code") in ("LOCK_TIMEOUT", "INTERNAL_ERROR") or "서버 처리 중 오류" in msg or "락" in msg or "잠금" in msg:
@@ -295,15 +327,40 @@ class SheetsLogger:
         if self._send(item) == "retry":
             self._down_until = time.time() + NETWORK_DOWN_BACKOFF_SEC
 
+    def _poll_commands_once(self) -> None:
+        """대시보드 원격 명령 큐 1회 비차단 조회 (조회 실패 시 outbox에 보관하지 않음)."""
+        if not self.webhook_url or time.time() < self._down_until:
+            return
+        item = {
+            "type": "POLL_COMMANDS",
+            "data": {"strategy_name": self.strategy_name},
+            "extra": {"strategy_name": self.strategy_name},
+            "attempts": 0,
+        }
+        if self._send(item) == "retry":
+            self._down_until = time.time() + NETWORK_DOWN_BACKOFF_SEC
+
+    def _maybe_poll_commands(self) -> None:
+        now = time.time()
+        if (
+            self._poll_requested_at > 0
+            and (now - self._poll_requested_at) <= 15.0
+            and self._poll_interval_sec > 0
+            and (now - self._last_cmd_poll) >= self._poll_interval_sec
+        ):
+            self._last_cmd_poll = now
+            self._poll_commands_once()
+
     def _worker(self) -> None:
         last_flush = 0.0
         while not self._stop.is_set():
             try:
-                item = self._q.get(timeout=1.0)
+                item = self._q.get(timeout=0.5)
             except queue.Empty:
                 self._busy = True
                 try:
                     self._send_pending_state()
+                    self._maybe_poll_commands()
                     if time.time() - last_flush >= OUTBOX_RETRY_SEC:
                         self._flush_outbox()
                         last_flush = time.time()
@@ -315,6 +372,7 @@ class SheetsLogger:
             self._busy = True
             try:
                 self._process(item)
+                self._maybe_poll_commands()
             except Exception as e:
                 self._log(f"백그라운드 전송 처리 오류: {e}")
             finally:
@@ -559,6 +617,61 @@ class SheetsLogger:
             return True
         except Exception as e:
             self._log(f"봇 상태 전송 준비 오류 (매매 정상 지속): {e}")
+            return False
+
+    # ------------------------------------------------------------------
+    # 원격 수동 명령 수신 및 처리 응답 (대시보드 연동)
+    # ------------------------------------------------------------------
+    def request_command_poll(self, interval_sec: float = 2.0) -> None:
+        """
+        백그라운드 스레드가 지정 주기(초)로 대시보드 명령 큐를 조회하도록 갱신.
+        - 봇 메인 루프는 절대 네트워크 I/O 로 블로킹되지 않습니다.
+        """
+        if not self.webhook_url:
+            return
+        self._poll_interval_sec = max(1.0, float(interval_sec))
+        self._poll_requested_at = time.time()
+        if self.async_mode:
+            self._ensure_worker()
+        elif (time.time() - self._last_cmd_poll) >= self._poll_interval_sec:
+            self._last_cmd_poll = time.time()
+            self._poll_commands_once()
+
+    def pop_commands(self) -> List[Dict[str, Any]]:
+        """백그라운드에서 수신된 대기 명령을 비차단으로 모두 꺼냅니다."""
+        items: List[Dict[str, Any]] = []
+        while True:
+            try:
+                items.append(self._cmd_q.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def ack_command(
+        self,
+        cmd_id: str,
+        status: str,
+        message: str = "",
+        result: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """수동 명령 처리 결과(EXECUTED / REJECTED / EXPIRED)를 서버에 비차단 보고."""
+        try:
+            data = {
+                "strategy_name": self.strategy_name,
+                "cmd_id": str(cmd_id),
+                "status": str(status).upper(),
+                "message": str(message),
+                "result": result if isinstance(result, dict) else {},
+                "timestamp": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            return self._enqueue({
+                "type": "ACK_COMMAND",
+                "data": data,
+                "extra": {"strategy_name": self.strategy_name},
+                "attempts": 0,
+            })
+        except Exception as e:
+            self._log(f"명령 ACK 전송 준비 오류: {e}")
             return False
 
     # ------------------------------------------------------------------

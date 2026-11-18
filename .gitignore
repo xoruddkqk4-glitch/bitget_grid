@@ -25,3 +25,12 @@ telegram_alert_배포.py
 .idea/
 .DS_Store
 Thumbs.db
+
+# Runtime State & Sheets Outbox (서버·실행 시 동적 생성 상태파일 보호)
+.*_baseline.json
+.*_cooldown.json
+.*_gap_orders.json
+.*_insufficient_funds.json
+.*_trend_riding.json
+.*_manual_sell.json
+sheets_outbox_*.jsonl
