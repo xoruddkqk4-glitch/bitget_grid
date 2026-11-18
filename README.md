@@ -887,3 +887,21 @@
   - `python -m py_compile Grid_Bitget.py` 로컬 및 EC2 원격 정적 구문 검증 완료 (`REMOTE_COMPILE_OK`, 오류 0건)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 자동 배포 및 프로세스 안전 재기동(`pkill -15`) 완료
   - 텔레그램 종료(`⏹️ [비트겟 그리드봇 종료]`)/시작(`🚀 [비트겟 그리드봇 시작]`) 안내 메시지 발송 및 실시간 폴링 프로세스 정상 가동 확인
+
+## [2026-11-18 11:00] 업데이트 이력 (Commit ID: a4590f2)
+- **수정 내용**:
+  - **1) 추세 라이딩(3-State 엔진) 동적 이익 보존 매도선 도입 (`PROFIT_RATIO` 기본 · `STEP_LOCK` 상수 전환 지원) ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - 고점 급등(+7%대) 후 1시간봉 5MA 이탈 전 되돌림 시 고정 `+0.7%` 보존선까지 수익을 반납하던 문제를 해결하기 위해 `TREND_RIDING_SELL_MODE` 기본값을 `"PROFIT_RATIO"`로 전환 (`"STEP_LOCK"`, `"STAGE1_ONLY"`, `"ALL"`, `"OFF"` 상수 전환 지원)
+    - `PROFIT_RATIO`: `최고수익률 >= +1.5%`(`RIDING_PROFIT_LOCK_ACTIVATE_PCT`) 도달 시 보존 매도선을 `max(+0.7%, 최고수익률 × 0.70)`(`RIDING_PROFIT_LOCK_RATIO`)으로 연속 상향
+    - `STEP_LOCK`: `RIDING_STEP_UNIT_PCT = 2.0%`, `RIDING_STEP_BUFFER_PCT = 0.4%p` 기준으로 `+2.4%→2.0%`, `+4.4%→4.0%`, `+6.4%→6.0%` 계단식 잠금 지원
+    - `라이딩_보존매도선_계산()` 헬퍼 신설 및 `매도실행()`, `경계틱_보존매도`, `_그리드_열린차수_스냅샷()`, `봇_상태_동기화()`에 동적 보존선/최고수익률(`peak_pct`, `riding_floor_pct`, `riding_floor_price`, `riding_floor_tag`) 일관 반영
+  - **2) 추세 라이딩 홀딩 차수 수동 익절 실행기(4중 안전 가드) 및 비차단 원격 명령 폴링 연동 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py), [`sheets_logger.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/sheets_logger.py), [`.gitignore`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.gitignore))**:
+    - `SheetsLogger`에 백그라운드 워커 기반 비차단 명령 폴링/보고 인터페이스(`request_command_poll()`, `pop_commands()`, `ack_command()`, `_ingest_pending_commands()`) 추가
+    - `main_loop()` 단일 스레드에서 `라이딩_수동매도_처리()`가 4중 안전 가드(① 60초 TTL, ② `라이딩_중 == True`, ③ 엑셀 미청산 보유 & `cmd_id` 중복 차단, ④ 평가 수익률 `>= +0.7%`) 검증 후 `reduceOnly=True` 시장가 매도 실행
+    - 체결 시 엑셀 `청산유형 = "라이딩수동익절"` 기록(일일 정산 정상 익절 집계), 구글 시트 `MANUAL_RIDING_SELL` 전송, 텔레그램 알림 및 `ACK_COMMAND` 응답 처리
+    - `.gitignore`에 런타임 상태 JSON(`.*_baseline.json`, `.*_cooldown.json`, `.*_gap_orders.json`, `.*_insufficient_funds.json`, `.*_trend_riding.json`, `.*_manual_sell.json`) 및 `sheets_outbox_*.jsonl` 무시 규칙 추가
+- **검증 결과**:
+  - `python -m py_compile Grid_Bitget.py sheets_logger.py` 로컬 및 EC2 원격 구문 검증 완료 (`REMOTE_COMPILE_OK`, 오류 0건)
+  - 오프라인 모의 단위 테스트(`PROFIT_RATIO` / `STEP_LOCK` 계산, 89차 리플레이 `+5.0883%` 보존선 청산, `라이딩_수동매도_처리` 4중 가드, `SheetsLogger` 명령 큐/ACK) 전체 통과
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/`) 파일 배포 및 `pkill -15` 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 재기동(PID `1589979`) 확인
+  - 시작 배너(`라이딩 중 매도: [PROFIT_RATIO] 고점 +1.5% 이상 수익의 70% 보존 (미만 +0.7%)`) 및 실시간 폴링(`폴링#2160`) 정상 가동 확인
