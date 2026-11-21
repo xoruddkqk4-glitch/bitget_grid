@@ -682,6 +682,203 @@ COLUMNS = [
     "청산유형", "매수유형",
 ]
 
+# --- 더미 매매 단일 원장 통합 상수 및 헬퍼 ---
+DUMMY_BUY_TYPE_PREFIX = "더미_"
+DUMMY_SELL_TYPES = {"더미청산", "더미전체청산"}
+_last_level1_insufficient_ts: Dict[str, float] = {}
+
+
+def 더미_매수유형_생성(base_type: str = "일반매수") -> str:
+    """원본 매수유형을 원장 더미 매수유형('더미_...')으로 변환."""
+    b = str(base_type or "일반매수").strip()
+    if not b or b.lower() == "nan":
+        b = "일반매수"
+    return b if b.startswith(DUMMY_BUY_TYPE_PREFIX) else f"{DUMMY_BUY_TYPE_PREFIX}{b}"
+
+
+def 더미_원본유형(매수유형: Any) -> str:
+    """더미 매수유형('더미_...')에서 접두사를 제거한 원본 유형 문자열 반환."""
+    if 매수유형 is None or pd.isna(매수유형):
+        return "일반매수"
+    s = str(매수유형).strip()
+    if not s or s.lower() == "nan":
+        return "일반매수"
+    return s[len(DUMMY_BUY_TYPE_PREFIX):] if s.startswith(DUMMY_BUY_TYPE_PREFIX) else s
+
+
+def 더미행_여부(row: Any) -> bool:
+    """단일 원장 행이 더미 행인지 판별 (매수유형 접두사 + 청산유형 + 매수수량<=0 삼중 가드)."""
+    if row is None:
+        return False
+    if hasattr(row, "get"):
+        raw_btype = row.get("매수유형")
+        if raw_btype is not None and pd.notna(raw_btype):
+            if str(raw_btype).strip().startswith(DUMMY_BUY_TYPE_PREFIX):
+                return True
+        raw_ctype = row.get("청산유형")
+        if raw_ctype is not None and pd.notna(raw_ctype):
+            if str(raw_ctype).strip() in DUMMY_SELL_TYPES:
+                return True
+        raw_qty = row.get("매수수량")
+        if raw_qty is not None and pd.notna(raw_qty):
+            try:
+                if float(raw_qty) <= 0.0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def 더미행_마스크(df: pd.DataFrame) -> pd.Series:
+    """DataFrame 전체에 대한 더미 행 Boolean 마스크."""
+    if df is None:
+        return pd.Series(dtype=bool)
+    mask = pd.Series(False, index=df.index, dtype=bool)
+    if df.empty:
+        return mask
+    if "매수유형" in df.columns:
+        b_s = df["매수유형"].where(df["매수유형"].notna(), "").astype(str).str.strip()
+        mask = mask | b_s.str.startswith(DUMMY_BUY_TYPE_PREFIX)
+    if "청산유형" in df.columns:
+        c_s = df["청산유형"].where(df["청산유형"].notna(), "").astype(str).str.strip()
+        mask = mask | c_s.isin(DUMMY_SELL_TYPES)
+    if "매수수량" in df.columns:
+        qty_s = pd.to_numeric(df["매수수량"], errors="coerce")
+        mask = mask | (qty_s.notna() & (qty_s <= 0.0))
+    return mask
+
+
+def 실매수_마스크(df: pd.DataFrame) -> pd.Series:
+    """DataFrame 전체에 대한 실매수 행 Boolean 마스크."""
+    if df is None:
+        return pd.Series(dtype=bool)
+    if df.empty:
+        return pd.Series(False, index=df.index, dtype=bool)
+    return ~더미행_마스크(df)
+
+
+def _원장_컬럼타입_정규화(df: pd.DataFrame) -> pd.DataFrame:
+    """신규/전체미청산 DataFrame에 매도 값 대입 시 pandas dtype 충돌 방지."""
+    if df is None:
+        return df
+    for _str_col in ("청산유형", "매수유형"):
+        if _str_col in df.columns and df[_str_col].dtype != object:
+            df[_str_col] = df[_str_col].astype(object)
+    for _dt_col in ("매수날짜", "매도날짜"):
+        if _dt_col in df.columns:
+            _s = pd.to_datetime(df[_dt_col], errors="coerce")
+            if hasattr(_s.dt, "as_unit"):
+                try:
+                    _s = _s.dt.as_unit("us")
+                except Exception:
+                    pass
+            df[_dt_col] = _s
+    for _num_col in (
+        "매도가", "매도수량", "매도금액", "매도시현재가", "매도슬리피지%",
+        "수수료", "실현손익", "수익률", "누적실현손익",
+    ):
+        if _num_col in df.columns:
+            df[_num_col] = pd.to_numeric(df[_num_col], errors="coerce").astype(float)
+    return df
+
+
+def _더미매수_원장추가(
+    df: pd.DataFrame,
+    file_name: str,
+    Ticker: str,
+    차수: int,
+    현재가: float,
+    buy_type: str = "일반매수",
+) -> Tuple[pd.DataFrame, bool]:
+    """더미 매수 1행을 원장(df)에 추가하고 저장 (동일 차수 미청산 중복 방지)."""
+    if df is not None and not df.empty:
+        if not df[(df["차수"] == int(차수)) & (df["매도날짜"].isnull())].empty:
+            return df, False
+    new_row = pd.DataFrame([{
+        "종목": Ticker,
+        "차수": int(차수),
+        "매수날짜": 지금(),
+        "매수가": float(현재가),
+        "매수수량": 0.0,
+        "매수금액": 0.0,
+        "매수시현재가": float(현재가),
+        "매수슬리피지%": 0.0,
+        "최고수익률": 0.0,
+        "매수유형": 더미_매수유형_생성(buy_type),
+    }])
+    if df is None or df.empty:
+        df = new_row.reindex(columns=COLUMNS)
+        df["매수날짜"] = pd.to_datetime(df["매수날짜"], errors="coerce")
+        df["매도날짜"] = pd.to_datetime(df["매도날짜"], errors="coerce")
+    else:
+        df = pd.concat([df, new_row], ignore_index=True)
+    매매기록저장(df, file_name)
+    return df, True
+
+
+def _더미_미청산_일괄마감(
+    df: pd.DataFrame,
+    현재가: float,
+    누적_추적기: float,
+    청산유형: str = "더미전체청산",
+) -> int:
+    """원장에 남아 있는 미청산 더미 행들을 거래소 주문 없이 수익 0으로 일괄 마감."""
+    if df is None or df.empty:
+        return 0
+    dummy_indices = df.index[df["매도날짜"].isnull() & 더미행_마스크(df)]
+    if len(dummy_indices) == 0:
+        return 0
+    _원장_컬럼타입_정규화(df)
+    now_dt = 지금()
+    for idx in dummy_indices:
+        df.at[idx, "매도날짜"] = now_dt
+        df.at[idx, "매도가"] = float(현재가)
+        df.at[idx, "매도수량"] = 0.0
+        df.at[idx, "매도금액"] = 0.0
+        df.at[idx, "매도시현재가"] = float(현재가)
+        df.at[idx, "매도슬리피지%"] = 0.0
+        df.at[idx, "수수료"] = 0.0
+        df.at[idx, "실현손익"] = 0.0
+        df.at[idx, "수익률"] = 0.0
+        df.at[idx, "누적실현손익"] = float(누적_추적기)
+        df.at[idx, "청산유형"] = 청산유형
+    return int(len(dummy_indices))
+
+
+def _원장_미청산더미_상태생성(Ticker: str, df: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+    """대시보드 상태 동기화용 미청산 더미 목록을 원장(df)에서 생성 (기존 insufficient_funds 스키마 호환)."""
+    try:
+        if df is None:
+            file_name = (trade_config.get(Ticker) or {}).get("file_name")
+            if not file_name:
+                return {"attempts": []}
+            df = 매매기록불러오기(file_name)
+        if df is None or df.empty:
+            return {"attempts": []}
+        dummy_open = df[df["매도날짜"].isnull() & 더미행_마스크(df)]
+        if dummy_open.empty:
+            return {"attempts": []}
+        attempts: List[Dict[str, Any]] = []
+        for _, r in dummy_open.sort_values(by=["차수"], kind="stable").iterrows():
+            try:
+                lvl = int(r["차수"])
+                px = float(r["매수가"])
+                if lvl <= 0 or px <= 0:
+                    continue
+                buy_dt = pd.to_datetime(r.get("매수날짜"), errors="coerce")
+                ts_iso = buy_dt.to_pydatetime().isoformat() if pd.notna(buy_dt) else 지금().isoformat()
+                attempts.append({
+                    "차수": lvl,
+                    "price": px,
+                    "buy_type": 더미_원본유형(r.get("매수유형")),
+                    "timestamp": ts_iso,
+                })
+            except Exception:
+                continue
+        return {"attempts": attempts}
+    except Exception:
+        return {"attempts": []}
+
 
 # ===============================
 # 안전 종료 처리 (SIGINT / SIGTERM)
@@ -746,10 +943,15 @@ def 매매기록불러오기(file_name: str) -> pd.DataFrame:
                 return cached["df"].copy()
 
         df = pd.read_excel(file_name, engine="openpyxl")
-        if "매수날짜" in df:
-            df["매수날짜"] = pd.to_datetime(df["매수날짜"], errors="coerce")
-        if "매도날짜" in df:
-            df["매도날짜"] = pd.to_datetime(df["매도날짜"], errors="coerce")
+        for _dt_col in ("매수날짜", "매도날짜"):
+            if _dt_col in df:
+                _s = pd.to_datetime(df[_dt_col], errors="coerce")
+                if hasattr(_s.dt, "as_unit"):
+                    try:
+                        _s = _s.dt.as_unit("us")
+                    except Exception:
+                        pass
+                df[_dt_col] = _s
 
         # --- 누락된 신규 컬럼 자동 보완 ---
         # - 기존 엑셀 파일이 있는 경우 신규 컬럼이 없을 수 있음
@@ -783,6 +985,12 @@ def 매매기록저장(df: pd.DataFrame, file_name: str):
         # 청산 완료된 행만 추출 (매도날짜가 NaT가 아닌 행)
         cleared_mask = df["매도날짜"].notna()
         if cleared_mask.any():
+            # 더미 청산 행의 실현손익/수수료는 항상 0.0으로 보정하여 누적실현손익 오염 방지
+            d_cleared = 더미행_마스크(df) & cleared_mask
+            if d_cleared.any():
+                _원장_컬럼타입_정규화(df)
+                df.loc[d_cleared, "실현손익"] = 0.0
+                df.loc[d_cleared, "수수료"] = 0.0
             # 매도날짜 시간순으로 정렬한 인덱스 순서로 cumsum 계산
             cleared_df = df[cleared_mask].copy()
             cleared_df = cleared_df.sort_values(by=["매도날짜"], kind="stable")
@@ -1221,10 +1429,8 @@ def 공백복원_상태저장(Ticker: str, state: Dict[str, Any]):
         print(f"[공백복원 상태 저장 실패] {e}")
 
 def 공백복원_상태클리어(Ticker: str, clear_insufficient_funds: bool = False):
-    """공백 예약 주문 상태 초기화 (기본값은 대기 중인 더미 매수 기록 보존, 전체 청산 시에만 더미 트래커 초기화)"""
+    """공백 예약 주문 상태 초기화"""
     공백복원_상태저장(Ticker, {"orders": [], "last_rebalance": None})
-    if clear_insufficient_funds:
-        잔고부족_트래커_클리어(Ticker)
 
 def 공백복원_예약차수_조회(Ticker: str) -> Tuple[bool, int, float, set]:
     """
@@ -1262,215 +1468,84 @@ def 공백복원_예약차수_조회(Ticker: str) -> Tuple[bool, int, float, set
 
 
 # =========================================================
-# 📌 잔고 부족 가상 매수 시도 트래커 (v2.4 비상 자가치유 롤다운 모듈)
+# 📌 레거시 잔고부족 더미 JSON 1회성 원장 이관 유틸
 # =========================================================
 
 def _insufficient_funds_state_path(Ticker: str) -> str:
-    """잔고 부족 매수 시도 상태 파일 경로"""
+    """레거시 잔고 부족 매수 시도 JSON 파일 경로 (기동 시 1회성 원장 이관용)"""
     safe = Ticker.replace('/', '_').replace(':', '_')
     base_dir = "/var/autobot/bitget_grid" if os.path.exists("/var/autobot/bitget_grid") else "."
     return os.path.join(base_dir, f".{safe}_insufficient_funds.json")
 
-def 잔고부족_상태로드(Ticker: str) -> Dict[str, Any]:
-    """잔고 부족 매수 시도 상태 로드"""
+
+def _레거시_더미JSON_원장이관(Ticker: str) -> int:
+    """
+    기존 .insufficient_funds.json 에 남아 있던 미청산 더미 기록을
+    단일 엑셀 원장(df)으로 1회성 자동 이관하고 원본 파일은 .migrated 로 백업.
+    (1차 더미는 예외 정책에 따라 이관하지 않고 건너뜀)
+    """
     path = _insufficient_funds_state_path(Ticker)
-    default: Dict[str, Any] = {"attempts": []}
     if not os.path.exists(path):
-        return default
+        return 0
+    migrated_count = 0
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict) or "attempts" not in data:
-            return default
-        return data
-    except Exception as e:
-        print(f"[잔고부족 상태 로드 실패] {e}")
-        return default
-
-def 잔고부족_상태저장(Ticker: str, state: Dict[str, Any]) -> None:
-    """잔고 부족 상태 원자적(Atomic) 저장"""
-    try:
-        path = _insufficient_funds_state_path(Ticker)
-        base_dir = os.path.dirname(path)
-        if base_dir and not os.path.exists(base_dir):
-            os.makedirs(base_dir, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-        try:
-            봇_상태_동기화(Ticker)
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"[잔고부족 상태 저장 실패] {e}")
-
-def 잔고부족_트래커_클리어(Ticker: str) -> None:
-    """사이클 전체 청산 또는 전체 리셋 시 잔고부족 트래커 초기화"""
-    잔고부족_상태저장(Ticker, {"attempts": []})
-
-def 잔고부족_특정차수_제거(Ticker: str, 차수: int, buy_type: Optional[str] = None) -> None:
-    """특정 차수(및 선택적 buy_type)의 더미 기록만 정밀 제거 (다른 차수의 대기 더미 보존)"""
-    state = 잔고부족_상태로드(Ticker)
-    attempts = state.get("attempts", [])
-    if not attempts:
-        return
-    target_lvl = int(차수)
-    filtered = []
-    for a in attempts:
-        try:
-            lvl = int(a.get("차수", 0))
-            btype = str(a.get("buy_type") or "일반매수")
-        except Exception:
-            continue
-        if lvl == target_lvl and (buy_type is None or btype == buy_type):
-            continue
-        filtered.append(a)
-    if len(filtered) != len(attempts):
-        state["attempts"] = filtered
-        잔고부족_상태저장(Ticker, state)
-
-def 잔고부족_시도기록(Ticker: str, 차수: int, 현재가: float, buy_type: str = "일반매수") -> None:
-    """
-    증거금 부족(InsufficientFunds)으로 매수 실패 시 차수, 시세, 유형(buy_type), 타임스탬프 기록.
-    엑셀 원장을 오염시키지 않고 독립 상태 파일에만 누적.
-    동일 (차수, buy_type)이 이미 존재할 경우 중복 누적을 방지하고 최신 타임스탬프 갱신(Upsert).
-    """
-    state = 잔고부족_상태로드(Ticker)
-    now_str = 지금().isoformat()
-    attempts = state.get("attempts", [])
-    cutoff = 지금() - timedelta(hours=24)
-
-    # 24시간 이내 유효한 기록 필터링 및 기존 동일 (차수, buy_type) 정제 (중복 누적 방지)
-    by_key: Dict[Tuple[int, str], Dict[str, Any]] = {}
-    for a in attempts:
-        try:
-            lvl = int(a.get("차수", 0))
-            if lvl <= 0:
-                continue
-            btype = str(a.get("buy_type") or "일반매수")
-            if "buy_type" not in a or not a.get("buy_type"):
-                a["buy_type"] = btype
-            ts = datetime.fromisoformat(a.get("timestamp", ""))
-            if ts.tzinfo is not None:
-                ts = ts.astimezone(KST).replace(tzinfo=None)
-            if ts >= cutoff:
-                key = (lvl, btype)
-                if key not in by_key or ts > by_key[key]["ts_obj"]:
-                    by_key[key] = {
-                        "entry": a,
-                        "ts_obj": ts
-                    }
-        except Exception:
-            continue
-
-    target_lvl = int(차수)
-    target_btype = str(buy_type or "일반매수")
-    target_key = (target_lvl, target_btype)
-    if target_key in by_key:
-        # 이미 존재하는 (차수, buy_type): 최초 진입가는 유지하고 타임스탬프만 최신으로 갱신
-        by_key[target_key]["entry"]["timestamp"] = now_str
-    else:
-        # 신규 차수 추가
-        by_key[target_key] = {
-            "entry": {
-                "차수": target_lvl,
-                "price": float(현재가),
-                "buy_type": target_btype,
-                "timestamp": now_str
-            },
-            "ts_obj": 지금()
-        }
-
-    # 차수 오름차순으로 정렬하여 저장
-    sorted_attempts = [v["entry"] for _, v in sorted(by_key.items(), key=lambda item: (item[0][0], item[0][1]))]
-    state["attempts"] = sorted_attempts
-    잔고부족_상태저장(Ticker, state)
-
-
-def 잔고부족_최근시도횟수(Ticker: str, window_sec: int = 2400) -> int:
-    """
-    최근 window_sec (기본 2400초 = 40분) 이내에 기록된 고유 차수(unique level) 개수 반환.
-    급락형 파동 판별: 40분 내 서로 다른 차수 5회 이상 발생 시에만 쿨링 발동.
-    """
-    state = 잔고부족_상태로드(Ticker)
-    attempts = state.get("attempts", [])
-    if not attempts:
-        return 0
-    cutoff = 지금() - timedelta(seconds=window_sec)
-    recent_levels = set()
-    for a in attempts:
-        try:
-            if str(a.get("buy_type") or "일반매수") == "공백복원예약":
-                continue
-            ts = datetime.fromisoformat(a.get("timestamp", ""))
-            if ts.tzinfo is not None:
-                ts = ts.astimezone(KST).replace(tzinfo=None)
-            if ts >= cutoff:
-                recent_levels.add(int(a["차수"]))
-        except Exception:
-            pass
-    return len(recent_levels)
-
-def 잔고부족_가상차수_조회(
-    Ticker: str,
-    차수: int,
-    include_gap_reserve: bool = False,
-    buy_type: Optional[str] = None
-) -> Optional[Dict[str, Any]]:
-    """
-    df에 기록되지 못한 직전 가상 차수의 시도 기록 조회 (최근 6시간 이내).
-    - include_gap_reserve=False(기본값): 하락 그리드 기준가 탐색 시 상승 반등용 '공백복원예약' 더미는 제외.
-    - buy_type 지정 시 해당 유형만 일치 조회.
-    """
-    state = 잔고부족_상태로드(Ticker)
-    attempts = state.get("attempts", [])
-    cutoff = 지금() - timedelta(hours=6)
-    matched = []
-    for a in attempts:
-        if int(a.get("차수", 0)) == int(차수):
-            a_btype = str(a.get("buy_type") or "일반매수")
-            if buy_type is not None:
-                if a_btype != buy_type:
+        attempts = data.get("attempts", []) if isinstance(data, dict) else []
+        file_name = (trade_config.get(Ticker) or {}).get("file_name")
+        if file_name and attempts:
+            df = 매매기록불러오기(file_name)
+            open_levels = (
+                set(int(x) for x in df[df["매도날짜"].isnull()]["차수"].dropna())
+                if (df is not None and not df.empty)
+                else set()
+            )
+            new_rows = []
+            for a in sorted(attempts, key=lambda x: int(x.get("차수", 0) or 0)):
+                try:
+                    lvl = int(a.get("차수", 0) or 0)
+                    px = float(a.get("price", 0.0) or 0.0)
+                except Exception:
                     continue
-            elif not include_gap_reserve and a_btype == "공백복원예약":
-                continue
-            try:
-                ts = datetime.fromisoformat(a.get("timestamp", ""))
-                if ts.tzinfo is not None:
-                    ts = ts.astimezone(KST).replace(tzinfo=None)
-                if ts >= cutoff:
-                    matched.append(a)
-            except Exception:
-                continue
-    if matched:
-        return matched[-1]
-    return None
-
-def 잔고부족_최근기록_여부(
-    Ticker: str,
-    차수: int,
-    cooldown_sec: int = 60,
-    buy_type: Optional[str] = None
-) -> bool:
-    """해당 차수가 최근 cooldown_sec 초 이내에 이미 시도된 적이 있는지 여부 (거래소 API 반복 호출 폭주 방지)"""
-    v = 잔고부족_가상차수_조회(
-        Ticker,
-        차수,
-        include_gap_reserve=(buy_type == "공백복원예약"),
-        buy_type=buy_type
-    )
-    if not v:
-        return False
-    try:
-        ts = datetime.fromisoformat(v.get("timestamp", ""))
-        if ts.tzinfo is not None:
-            ts = ts.astimezone(KST).replace(tzinfo=None)
-        if (지금() - ts).total_seconds() < cooldown_sec:
-            return True
-    except Exception:
-        pass
-    return False
+                if lvl <= 1 or px <= 0.0 or lvl in open_levels:
+                    continue
+                btype = 더미_원본유형(a.get("buy_type"))
+                ts = pd.to_datetime(a.get("timestamp"), errors="coerce")
+                if pd.notna(ts):
+                    ts_dt = ts.to_pydatetime()
+                    if ts_dt.tzinfo is not None:
+                        ts_dt = ts_dt.astimezone(KST).replace(tzinfo=None)
+                else:
+                    ts_dt = 지금()
+                new_rows.append({
+                    "종목": Ticker,
+                    "차수": lvl,
+                    "매수날짜": ts_dt,
+                    "매수가": px,
+                    "매수수량": 0.0,
+                    "매수금액": 0.0,
+                    "매수시현재가": px,
+                    "매수슬리피지%": 0.0,
+                    "최고수익률": 0.0,
+                    "매수유형": 더미_매수유형_생성(btype),
+                })
+                open_levels.add(lvl)
+                migrated_count += 1
+            if new_rows:
+                add_df = pd.DataFrame(new_rows)
+                if df is None or df.empty:
+                    df = add_df.reindex(columns=COLUMNS)
+                    df["매수날짜"] = pd.to_datetime(df["매수날짜"], errors="coerce")
+                    df["매도날짜"] = pd.to_datetime(df["매도날짜"], errors="coerce")
+                else:
+                    df = pd.concat([df, add_df], ignore_index=True)
+                매매기록저장(df, file_name)
+        os.replace(path, path + ".migrated")
+        if migrated_count > 0:
+            print(f"🔄 [레거시 더미 이관] {Ticker}: {migrated_count}건 원장 이관 완료 ({path}.migrated)", flush=True)
+    except Exception as e:
+        print(f"⚠️ [레거시 더미 JSON 이관 실패] {Ticker}: {e}", flush=True)
+    return migrated_count
 
 def 라이딩_보존매도선_계산(최고수익률: float, mode: Optional[str] = None) -> Tuple[float, str]:
     """
@@ -1708,43 +1783,6 @@ def 구제적립금_차감(
     return st
 
 
-def 잔고부족_차수_하향시프트(Ticker: str) -> None:
-    """
-    상단 1차 전량 완판 시프트(2~N차 -> 1~(N-1)차) 직후 호출되어,
-    .insufficient_funds.json 에 대기 중인 일반/바닥Rebase 더미 차수(>1) 번호도 -1 시프트합니다.
-    """
-    state = 잔고부족_상태로드(Ticker)
-    attempts = state.get("attempts", [])
-    if not attempts:
-        return
-
-    changed = False
-    by_key: Dict[Tuple[int, str], Dict[str, Any]] = {}
-    for a in attempts:
-        try:
-            lvl = int(a.get("차수", 0))
-            btype = str(a.get("buy_type") or "일반매수")
-            if lvl <= 0:
-                continue
-            new_lvl = lvl
-            if btype in ("일반매수", "바닥Rebase") and lvl > 1:
-                new_lvl = lvl - 1
-                changed = True
-            updated = dict(a)
-            updated["차수"] = new_lvl
-            updated["buy_type"] = btype
-            key = (new_lvl, btype)
-            prev = by_key.get(key)
-            if prev is None or str(updated.get("timestamp", "")) >= str(prev.get("timestamp", "")):
-                by_key[key] = updated
-        except Exception:
-            continue
-
-    if changed:
-        state["attempts"] = [v for _, v in sorted(by_key.items(), key=lambda kv: (kv[0][0], kv[0][1]))]
-        잔고부족_상태저장(Ticker, state)
-
-
 def _그리드_열린차수_스냅샷(Ticker: str, 현재가: float = 0.0) -> Optional[List[Dict[str, Any]]]:
     """
     엑셀 원장의 미청산(매도날짜 없음) 행을 [{level, price, qty, time, peak_pct, riding_floor_pct, ...}] 로 변환.
@@ -1753,7 +1791,7 @@ def _그리드_열린차수_스냅샷(Ticker: str, 현재가: float = 0.0) -> Op
     """
     try:
         df = 매매기록불러오기(trade_config[Ticker]["file_name"])
-        open_df = df[df["매도날짜"].isnull()]
+        open_df = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
         px_ref = float(현재가) if float(현재가 or 0.0) > 0 else float(_최근_현재가_캐시.get(Ticker, 0.0) or 0.0)
         lots: List[Dict[str, Any]] = []
         for _, r in open_df.sort_values(by=["차수"]).iterrows():
@@ -1895,7 +1933,7 @@ def 봇_상태_동기화(Ticker: str, 현재가: float = 0.0):
         px_ref = float(현재가) if float(현재가 or 0.0) > 0 else float(_최근_현재가_캐시.get(Ticker, 0.0) or 0.0)
         c_state = 쿨링상태로드(Ticker)
         g_state = _대시보드용_공백예약_확장(Ticker, 공백복원_상태로드(Ticker))
-        i_state = 잔고부족_상태로드(Ticker)
+        i_state = _원장_미청산더미_상태생성(Ticker)
         baseline, cycle_count = 총수익_baseline_상태조회(Ticker)
         t_state = 추세라이딩_상태로드(Ticker)
         o_state = 구제적립금_상태로드(Ticker)
@@ -1991,45 +2029,6 @@ def 봇_상태_동기화(Ticker: str, 현재가: float = 0.0):
     except Exception as e:
         print(f"[봇 상태 동기화 실패] {e}")
 
-def 최근_총매수시도_고유차수수(df: pd.DataFrame, Ticker: str, window_sec: int = 2400) -> int:
-    """
-    최근 window_sec 초 이내에 발생한 '실제 매수 체결 차수'와 '잔고 부족 가상 매수 시도 차수'의
-    고유(unique) 차수 합집합 개수 계산.
-    급락형 파동(40분 내 5개 차수 급락) 감지용.
-    """
-    unique_levels = set()
-    cutoff = 지금() - timedelta(seconds=window_sec)
-
-    # 1) df에서 최근 체결된 차수 (상승 중 체결되는 '공백복원예약' 매수는 급락 쿨링 집계에서 제외)
-    if df is not None and not df.empty and "매수날짜" in df.columns and "차수" in df.columns:
-        dates = pd.to_datetime(df["매수날짜"], errors="coerce")
-        mask = dates >= cutoff
-        if "매수유형" in df.columns:
-            mask = mask & (df["매수유형"].fillna("") != "공백복원예약")
-        recent = df.loc[mask]
-        if not recent.empty:
-            for lvl in recent["차수"].dropna():
-                try:
-                    unique_levels.add(int(lvl))
-                except Exception:
-                    pass
-
-    # 2) 잔고부족 가상 시도 차수 (상승 반등 중 기록되는 '공백복원예약' 더미는 급락 쿨링 집계에서 제외)
-    state = 잔고부족_상태로드(Ticker)
-    for a in state.get("attempts", []):
-        try:
-            if str(a.get("buy_type") or "일반매수") == "공백복원예약":
-                continue
-            ts = datetime.fromisoformat(a.get("timestamp", ""))
-            if ts.tzinfo is not None:
-                ts = ts.astimezone(KST).replace(tzinfo=None)
-            if ts >= cutoff:
-                unique_levels.add(int(a["차수"]))
-        except Exception:
-            pass
-
-    return len(unique_levels)
-
 def 더미매수_텔레그램알림(
     Ticker: str,
     차수: int,
@@ -2047,7 +2046,7 @@ def 더미매수_텔레그램알림(
         title_symbol = Ticker.split('/')[0]
         필요금액 = float(config.get("매수금액", 0.0))
         간격 = config.get("매수간격", "")
-        btype = str(buy_type or "일반매수")
+        btype = 더미_원본유형(buy_type)
 
         if btype == "공백복원예약":
             유형라벨 = "공백 복원 예약 더미"
@@ -2099,6 +2098,7 @@ def 더미매수_텔레그램알림(
             level=f"{차수}차",
             price=현재가,
             amount=(필요금액 / 현재가) if 현재가 > 0 else 0.0,
+            is_dummy=True,
             note=note_str
         )
         # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2112,122 +2112,53 @@ def 더미매도_텔레그램알림(
     entry_price: float,
     현재가: float,
     config: Dict[str, Any],
-    buy_type: str = "일반매수"
+    buy_type: str = "일반매수",
+    단계_태그: str = ""
 ) -> None:
     """
-    증거금 부족으로 가상 기록된 더미 매수 차수가 반등하여 익절 목표가에 도달했을 때,
-    차수당 발송되는 텔레그램 안내 메시지 (가상 매도/청산).
+    증거금 부족으로 원장에 기록된 더미 매수 차수가 매도 조건에 도달해 청산(수익=0)될 때
+    발송되는 텔레그램/시트 안내 메시지.
     """
     try:
         title_symbol = Ticker.split('/')[0]
         매수금액 = float(config.get("매수금액", 0.0))
         수익률 = (현재가 / entry_price - 1.0) * 100.0 if entry_price > 0 else 0.0
         가상손익 = 매수금액 * (수익률 / 100.0)
-        btype = str(buy_type or "일반매수")
+        btype = 더미_원본유형(buy_type)
         type_desc = f"{btype} 더미 청산" if btype != "일반매수" else "더미 청산"
+        tag_desc = f" [{단계_태그}]" if 단계_태그 else ""
 
         msg = (
-            f"📈 *[{title_symbol}_그리드롱 가상 매도 ({type_desc})]* 📈\n"
+            f"📈 *[{title_symbol}_그리드롱 가상 매도 ({type_desc}{tag_desc})]* 📈\n"
             f"━━━━━━━━━━━━━━━\n"
             f"📊 *종목*: `{Ticker}`\n"
-            f"🔢 *가상 차수*: `{차수}차` ({type_desc})\n"
+            f"🔢 *가상 차수*: `{차수}차` ({type_desc}{tag_desc})\n"
             f"💵 *진입 시세*: `{entry_price:.6f} USDT`\n"
             f"🎯 *청산 시세*: `{현재가:.6f} USDT`\n"
-            f"✨ *가상 수익률*: `+{수익률:.2f}%` (`+{가상손익:+.4f} USDT`)\n"
-            f"💡 *안내*: 바닥 반등 회복 진행 중 (실제 잔고 보유분 회복 추적)\n"
+            f"✨ *가상 참고 수익률*: `{수익률:+.2f}%` (참고 `{가상손익:+.4f} USDT` / 실수익 `0.0000`)\n"
+            f"💡 *안내*: 원장 더미 청산 마감 완료 (실거래 손익 0)\n"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
-        print(f"📢 [가상 매도 알림 전송] {Ticker} {차수}차 ({btype}) 더미 청산 텔레그램 발송 완료", flush=True)
+        print(f"📢 [가상 매도 알림 전송] {Ticker} {차수}차 ({btype}{tag_desc}) 더미 청산 텔레그램 발송 완료", flush=True)
         # ━━━━━━━━━━━━━━━ [구글 시트 연동 로거] ━━━━━━━━━━━━━━━
-        # 가상 매도 청산 기록 전송
+        # 가상 매도 청산 기록 전송 (실손익 오염 방지를 위해 pnl=0.0, is_dummy=True 전송)
         sheet_logger.log_trade(
             action="DUMMY_SELL",
             symbol=Ticker,
             level=f"{차수}차",
             price=현재가,
-            amount=(매수금액 / entry_price) if entry_price > 0 else 0.0,
+            amount=0.0,
             fee=0.0,
-            pnl=가상손익,
-            pnl_pct=수익률,
-            note=f"가상 매도 청산 ({type_desc}) - 진입 {entry_price:.4f} → 청산 {현재가:.4f}"
+            pnl=0.0,
+            pnl_pct=0.0,
+            is_dummy=True,
+            note=f"가상 매도 청산 ({type_desc}{tag_desc}) - 진입 {entry_price:.4f} → 청산 {현재가:.4f} | 가상참고 {수익률:+.2f}% ({가상손익:+.4f} USDT)"
         )
         # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     except Exception as e:
         print(f"⚠️ [가상 매도 텔레그램 발송 실패] {e}", flush=True)
-
-
-def 더미_가상매도_감시_및_실행(Ticker: str, 현재가: float) -> None:
-    """
-    더미 매수 기록된 가상 차수들의 반등 여부를 감시하고,
-    목표가 도달 시 가상 매도 텔레그램 발송 및 상태 파일 원자적 갱신(청산 차수 제거).
-    DUMMY_SELL_ALERT_MODE 설정에 따라 작동 ("EACH", "ONCE", "OFF").
-    """
-    if DUMMY_SELL_ALERT_MODE == "OFF" or 현재가 <= 0:
-        return
-
-    try:
-        state = 잔고부족_상태로드(Ticker)
-        attempts = state.get("attempts", [])
-        if not attempts:
-            return
-
-        grid_cfg = trade_config.get(Ticker, {}).get("grid_config", {})
-        cleared_keys = set()
-        new_attempts = []
-
-        # 각 더미 차수의 목표가 도달 여부 확인
-        for a in attempts:
-            try:
-                차수 = int(a.get("차수", 0))
-                entry_price = float(a.get("price", 0.0))
-                a_btype = str(a.get("buy_type") or "일반매수")
-            except Exception:
-                continue
-
-            if 차수 <= 0 or entry_price <= 0:
-                continue
-
-            config = grid_cfg.get(차수, {})
-            매도간격 = float(config.get("매도간격", 0.7))
-            목표가 = entry_price * (1.0 + 매도간격 / 100.0)
-            item_key = (차수, a_btype)
-
-            # 가상 목표가 도달 시
-            if 현재가 >= 목표가:
-                # 동일 (차수, buy_type)에 대해 이번 루프에서 중복 발송 방지 (최초 1회만 발송)
-                if item_key not in cleared_keys:
-                    cleared_keys.add(item_key)
-                    if DUMMY_SELL_ALERT_MODE in ["EACH", "ONCE"]:
-                        더미매도_텔레그램알림(Ticker, 차수, entry_price, 현재가, config, buy_type=a_btype)
-                    print(
-                        f"✨ [더미 가상 청산] {Ticker} {차수}차({a_btype}) 도달! "
-                        f"진입 {entry_price:.6f} -> 현재 {현재가:.6f} (목표 {목표가:.6f})",
-                        flush=True
-                    )
-            else:
-                # 미청산된 차수는 유지 (이미 청산 처리된 (차수, buy_type)은 제외)
-                if item_key not in cleared_keys:
-                    new_attempts.append(a)
-
-        # 청산된 차수가 있으면 상태 원자적 저장 (해당 기록 제거로 중복 스팸 방지)
-        # 미청산 목록 내에서도 동일 (차수, buy_type) 중복을 최종 정제(deduplication)
-        if cleared_keys:
-            dedup_new = []
-            seen_keys = set()
-            for item in new_attempts:
-                lvl = int(item.get("차수", 0))
-                btype = str(item.get("buy_type") or "일반매수")
-                k = (lvl, btype)
-                if k not in seen_keys and k not in cleared_keys:
-                    seen_keys.add(k)
-                    dedup_new.append(item)
-            state["attempts"] = dedup_new
-            잔고부족_상태저장(Ticker, state)
-
-    except Exception as e:
-        print(f"⚠️ [더미 가상 매도 감시 오류] {Ticker}: {e}", flush=True)
 
 
 def 엑셀_스냅샷_백업(Ticker: str, file_name: str) -> str:
@@ -2376,9 +2307,10 @@ def 쿨링공백복원_실행(
     cut_records: List[Optional[Dict[str, Any]]] = []  # 시트 전송용 손절 체결 (엑셀 저장 후 일괄 전송)
     K_cut = 0
 
-    # 5. 상위 차수 강제 손절 분기 실행
+    # 5. 상위 차수 강제 손절 분기 실행 (실매수 포지션만 손절 대상으로 선정)
     if should_cut:
-        K_cut = min(K_new, len(미청산))
+        실매수_미청산 = 미청산[실매수_마스크(미청산)]
+        K_cut = min(K_new, len(실매수_미청산))
         if K_cut > 0:
             print(
                 f"🌪️ [공백 복원 롤다운 발동] {Ticker} | 직전가={P_prev:.4f} ➔ 체결가={rebase_px:.4f} "
@@ -2388,8 +2320,8 @@ def 쿨링공백복원_실행(
             # 안전장치: 엑셀 자동 스냅샷 백업
             엑셀_스냅샷_백업(Ticker, file_name)
 
-            # 상위 K_cut개 차수 시장가 강제 손절 (reduceOnly)
-            손절대상 = 미청산.sort_values(by=["매수가"], ascending=False).iloc[:K_cut]
+            # 상위 K_cut개 실매수 차수 시장가 강제 손절 (reduceOnly)
+            손절대상 = 실매수_미청산.sort_values(by=["매수가"], ascending=False).iloc[:K_cut]
             cut_indices = list(손절대상.index)
             cut_levels = list(손절대상["차수"].values)
             total_cut_qty = float(손절대상["매수수량"].sum())
@@ -2406,6 +2338,7 @@ def 쿨링공백복원_실행(
                 print(f"⚠️ [공백 복원 강제 손절 거래소 주문 실패 - fallback 체결가 적용] {e}", flush=True)
 
             # 엑셀 손절 마감 처리
+            _원장_컬럼타입_정규화(df)
             for c_idx in cut_indices:
                 b_px = float(df.loc[c_idx, "매수가"])
                 b_qty = float(df.loc[c_idx, "매수수량"])
@@ -2498,10 +2431,6 @@ def 쿨링공백복원_실행(
         "prev_price": effective_P_prev,
         "gap_pct": round(Gap_pct, 4)
     })
-    if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY":
-        잔고부족_특정차수_제거(Ticker, rebase_level)
-    else:
-        잔고부족_트래커_클리어(Ticker)
 
     # 9. 텔레그램 종합 리포트 발송
     try:
@@ -2594,8 +2523,16 @@ def 공백복원_종료_미매도차수_점검(Ticker: str, 사유: str, 현재�
         is_price_ordered = all(prices[i] >= prices[i + 1] for i in range(len(prices) - 1))
         price_order_str = "✅ 가격 내림차순 정합성 100% 정상" if is_price_ordered else "⚠️ 가격 역전 감지 (확인 필요)"
 
-        # 3) 비트겟 거래소 실제 롱 포지션 수량 대조
-        excel_total_qty = float(pd.to_numeric(미청산_정렬["매수수량"], errors="coerce").fillna(0.0).sum())
+        # 3) 비트겟 거래소 실제 롱 포지션 수량 대조 (더미 행은 수량 0이므로 실매수 행만 합산)
+        실매수_미청산 = 미청산_정렬[실매수_마스크(미청산_정렬)]
+        real_open_cnt = int(len(실매수_미청산))
+        dummy_open_cnt = int(total_open - real_open_cnt)
+        open_cnt_desc = (
+            f"총 {total_open}개 포지션 (실보유 {real_open_cnt}개 + 더미 {dummy_open_cnt}개)"
+            if dummy_open_cnt > 0 else
+            f"총 {total_open}개 포지션"
+        )
+        excel_total_qty = float(pd.to_numeric(실매수_미청산["매수수량"], errors="coerce").fillna(0.0).sum())
         exchange_pos = 현재_롱포지션_현황_조회(Ticker)
         exchange_qty = float(exchange_pos.get("contracts", 0.0) or 0.0) if exchange_pos else 0.0
         qty_diff = abs(excel_total_qty - exchange_qty)
@@ -2620,7 +2557,7 @@ def 공백복원_종료_미매도차수_점검(Ticker: str, 사유: str, 현재�
         title_sym = Ticker.split("/")[0]
         print(
             f"🔍 [공백 복원 종료 미매도 차수 점검] {Ticker} | 사유: {사유} | "
-            f"보유: {total_open}개 차수 | {reindex_desc} | {qty_match_str}",
+            f"보유: {open_cnt_desc} | {reindex_desc} | {qty_match_str}",
             flush=True
         )
 
@@ -2629,7 +2566,7 @@ def 공백복원_종료_미매도차수_점검(Ticker: str, 사유: str, 현재�
             f"━━━━━━━━━━━━━━━\n"
             f"📊 *종목*: `{Ticker}`\n"
             f"📌 *종료 사유*: {사유}\n"
-            f"🔢 *미매도 차수*: `1차 ~ {total_open}차` (총 {total_open}개 포지션)\n"
+            f"🔢 *미매도 차수*: `1차 ~ {total_open}차` ({open_cnt_desc})\n"
             f"🔄 *차수 정규화*: {reindex_desc}\n"
             f"⚖️ *거래소 대조*: {qty_match_str}\n"
             f"📐 *가격 정합성*: {price_order_str}\n"
@@ -2705,10 +2642,11 @@ def 비상_증거금확보_쿨링공백복원_실행(
         )
         return False
 
-    # 3. 필요 손절 차수 수 K 결정 (최대 캡 적용)
-    K = min(N - 1, MAX_GAP_CUT_LEVELS, len(미청산))
+    # 3. 필요 손절 차수 수 K 결정 (실매수 포지션만 대상, 최대 캡 적용)
+    실매수_미청산 = 미청산[실매수_마스크(미청산)]
+    K = min(N - 1, MAX_GAP_CUT_LEVELS, len(실매수_미청산))
     if K <= 0:
-        print(f"ℹ️ [비상 롤다운 스킵] 손절 대상 수량 0개 (K={K})", flush=True)
+        print(f"ℹ️ [비상 롤다운 스킵] 손절 대상 실포지션 수량 0개 (K={K})", flush=True)
         return False
 
     print(
@@ -2720,8 +2658,8 @@ def 비상_증거금확보_쿨링공백복원_실행(
     # 4. 안전장치: 엑셀 자동 스냅샷 백업
     엑셀_스냅샷_백업(Ticker, file_name)
 
-    # 5. [선(先) 손절] 상위 K개 차수 시장가 강제 손절 (reduceOnly)
-    손절대상 = 미청산.sort_values(by=["매수가"], ascending=False).iloc[:K]
+    # 5. [선(先) 손절] 상위 K개 실매수 차수 시장가 강제 손절 (reduceOnly)
+    손절대상 = 실매수_미청산.sort_values(by=["매수가"], ascending=False).iloc[:K]
     cut_indices = list(손절대상.index)
     cut_levels = list(손절대상["차수"].values)
     total_cut_qty = float(손절대상["매수수량"].sum())
@@ -2738,6 +2676,7 @@ def 비상_증거금확보_쿨링공백복원_실행(
         print(f"⚠️ [비상 롤다운 강제 손절 거래소 주문 실패 - fallback 체결가 적용] {e}", flush=True)
 
     # 엑셀 손절 마감 처리
+    _원장_컬럼타입_정규화(df)
     total_loss = 0.0
     cut_records: List[Optional[Dict[str, Any]]] = []  # 시트 전송용 손절 체결
     for c_idx in cut_indices:
@@ -2855,7 +2794,6 @@ def 비상_증거금확보_쿨링공백복원_실행(
 
     # 상태 클리어
     쿨링_rebase_클리어(Ticker)
-    잔고부족_트래커_클리어(Ticker)
 
     # 10. 텔레그램 종합 리포트 발송
     try:
@@ -2897,11 +2835,11 @@ def _가상_rebase_공백복원_처리(
     rebase_mode: str = ""
 ) -> None:
     """
-    [v2.7 무손절 + 잔고부족 더미전환 Rebase 처리]
+    [v3.0 단일 원장 통합 - 무손절 가상 Rebase 처리]
     - 완전 잔고 고갈 상태에서 쿨링 해제 Rebase에 진입할 때, 상위 차수 선손절 없이:
       1) 쿨링_rebase_클리어()를 즉시 호출해 다음 폴링의 1초 무한 API 재시도를 차단
-      2) 공백 N >= 2 이면 바닥 Rebase 더미 기록 + 무손절 공백 복원 동적 예약망 배치
-      3) 공백 N < 2 이면 일반 더미 매수로 기록
+      2) 공백 N >= 2 이면 기존 미청산 1~M 재정렬 후 바닥 Rebase 더미 원장 기록 + 공백 예약망 배치
+      3) 공백 N < 2 이면 일반 더미 매수로 원장 기록 (단, 1차는 원장 미기록 스킵)
     """
     쿨링_rebase_클리어(Ticker)
 
@@ -2926,13 +2864,19 @@ def _가상_rebase_공백복원_처리(
 
                 K_new = min(N - 1, MAX_GAP_CUT_LEVELS)
                 K_plan = min(K_new + prev_rem_count, MAX_GAP_CUT_LEVELS)
-                M = len(미청산)
+
+                # 기존 미청산 차수(실매수+더미) Re-indexing (높은 매수가 순 1..M)
+                미청산_정렬 = 미청산.sort_values(by=["매수가"], ascending=False)
+                M = len(미청산_정렬)
+                for new_level, (r_idx, _) in enumerate(미청산_정렬.iterrows(), start=1):
+                    df.loc[r_idx, "차수"] = new_level
+
                 effective_P_prev = max(P_prev, prev_P_prev) if prev_rem_count > 0 else P_prev
                 rebase_level = M + K_plan + 1
 
-                잔고부족_특정차수_제거(Ticker, rebase_level, buy_type="바닥Rebase")
-                잔고부족_시도기록(Ticker, rebase_level, float(현재가), buy_type="바닥Rebase")
-                is_new_dummy = True
+                df, is_new_dummy = _더미매수_원장추가(
+                    df, file_name, Ticker, rebase_level, float(현재가), buy_type="바닥Rebase"
+                )
 
                 first_target = round(float(현재가) * (1.0 + interval_pct / 100.0), 6)
                 safety_ceiling = effective_P_prev * (1.0 - interval_pct / 100.0) if effective_P_prev > 0 else 0.0
@@ -2963,12 +2907,13 @@ def _가상_rebase_공백복원_처리(
                     "gap_pct": round(Gap_pct, 4)
                 })
 
-                총시도수 = 최근_총매수시도_고유차수수(df, Ticker, BUY_COOLDOWN_WINDOW_SEC)
+                총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
                 if is_new_dummy:
                     더미매수_텔레그램알림(
                         Ticker, rebase_level, float(현재가), config, 총시도수,
                         buy_type="바닥Rebase", status_note=status_note
                     )
+                봇_상태_동기화(Ticker, 현재가=float(현재가))
                 print(
                     f"🛡️ [무손절 가상 Rebase] {Ticker} | 바닥가={현재가:.4f} ({rebase_level}차 더미) | "
                     f"상위 손절 0건 | {status_note}",
@@ -2976,14 +2921,21 @@ def _가상_rebase_공백복원_처리(
                 )
                 return
 
-    # 공백 2칸 미만 또는 미청산 없음: 일반 더미 매수로 기록
-    existing_dummy = 잔고부족_가상차수_조회(Ticker, 차수, include_gap_reserve=False)
-    is_new_dummy = existing_dummy is None
-    btype = str(existing_dummy.get("buy_type") or "일반매수") if existing_dummy else "일반매수"
-    잔고부족_시도기록(Ticker, 차수, float(현재가), buy_type=btype)
-    총시도수 = 최근_총매수시도_고유차수수(df, Ticker, BUY_COOLDOWN_WINDOW_SEC)
+    # 공백 2칸 미만 또는 미청산 없음: 1차는 원장 미기록 스킵, 2차+는 일반 더미 매수로 원장 기록
+    if int(차수) == 1:
+        now_ts = time.time()
+        if now_ts - _last_level1_insufficient_ts.get(Ticker, 0.0) >= 60.0:
+            _last_level1_insufficient_ts[Ticker] = now_ts
+            print(f"⚠️ [1차 Rebase 잔고 부족 - 원장 미기록 스킵] {Ticker} (잔고 확보 시 즉시 1차 진입)", flush=True)
+        return
+
+    df, is_new_dummy = _더미매수_원장추가(
+        df, file_name, Ticker, 차수, float(현재가), buy_type="일반매수"
+    )
+    총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
     if is_new_dummy:
-        더미매수_텔레그램알림(Ticker, 차수, float(현재가), config, 총시도수, buy_type=btype)
+        더미매수_텔레그램알림(Ticker, 차수, float(현재가), config, 총시도수, buy_type="일반매수")
+        봇_상태_동기화(Ticker, 현재가=float(현재가))
 
 
 def _공백복원_차수배정(
@@ -2991,9 +2943,8 @@ def _공백복원_차수배정(
     df: pd.DataFrame,
     state: Dict[str, Any],
     target_order: Dict[str, Any],
-    exclude_dummy_gap: bool = False
 ) -> int:
-    """공백 예약 매수 차수 배정 (미청산 및 선택적 공백예약 더미 차수 충돌 회피)"""
+    """공백 예약 매수 차수 배정 (원장 내 실매수+더미 미청산 차수 충돌 회피)"""
     rebase_level = int(state.get("base_level", 25))
     current_step = int(target_order.get("step", 1))
     assigned_level = int(target_order.get("level", rebase_level - current_step) or (rebase_level - current_step))
@@ -3003,14 +2954,6 @@ def _공백복원_차수배정(
         if (df is not None and not df.empty)
         else set()
     )
-    if exclude_dummy_gap:
-        i_state = 잔고부족_상태로드(Ticker)
-        for a in i_state.get("attempts", []):
-            if str(a.get("buy_type") or "일반매수") == "공백복원예약":
-                try:
-                    occupied.add(int(a.get("차수", 0)))
-                except Exception:
-                    pass
 
     if assigned_level in occupied:
         top_ceil = int(state.get("top_ceiling", 0) or 0)
@@ -3154,25 +3097,25 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
     file_name = trade_config[Ticker]["file_name"]
     df = 매매기록불러오기(file_name)
 
-    # ── 잔고 부족 시: 엑셀에 기록하지 않고 더미 매수로 전환 + 다음 예약가 동적 전진 ──
+    # ── 잔고 부족 시: 엑셀 원장에 수량=0 더미 매수로 기록 + 다음 예약가 동적 전진 ──
     if insufficient_err is not None:
         if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER"):
-            assigned_level = _공백복원_차수배정(Ticker, df, state, target_order, exclude_dummy_gap=True)
+            assigned_level = _공백복원_차수배정(Ticker, df, state, target_order)
             가상체결가 = float(현재가)
-            is_new_dummy = 잔고부족_가상차수_조회(
-                Ticker, assigned_level, include_gap_reserve=True, buy_type="공백복원예약"
-            ) is None
-            잔고부족_시도기록(Ticker, assigned_level, 가상체결가, buy_type="공백복원예약")
+            df, is_new_dummy = _더미매수_원장추가(
+                df, file_name, Ticker, assigned_level, 가상체결가, buy_type="공백복원예약"
+            )
             status_note, session_ended, end_reason = _공백복원_다음예약_전진(
                 Ticker, state, 가상체결가, current_step, rebase_level, amount_usdt, P_prev, interval_pct
             )
-            총시도수 = 최근_총매수시도_고유차수수(df, Ticker, BUY_COOLDOWN_WINDOW_SEC)
+            총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
             cfg = grid_cfg.get(assigned_level, grid_cfg.get(1, {}))
             if is_new_dummy:
                 더미매수_텔레그램알림(
                     Ticker, assigned_level, 가상체결가, cfg, 총시도수,
                     buy_type="공백복원예약", status_note=status_note
                 )
+                봇_상태_동기화(Ticker, 현재가=가상체결가)
             print(
                 f"⚠️ [공백 복원 예약 더미 전환] {Ticker} | 차수={assigned_level}차 | "
                 f"가상진입가={가상체결가:.4f} USDT | {status_note} | {insufficient_err}",
@@ -3186,7 +3129,7 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
         return False
 
     # 1) 실체결 성공: 역순 차수 배정 및 엑셀 원장 기록
-    assigned_level = _공백복원_차수배정(Ticker, df, state, target_order, exclude_dummy_gap=False)
+    assigned_level = _공백복원_차수배정(Ticker, df, state, target_order)
     temp_row = pd.DataFrame([{
         "종목": Ticker,
         "차수": assigned_level,
@@ -3202,7 +3145,6 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
     # 기존 행들의 차수는 절대로 덮어쓰지 않고 새 행만 추가!
     df = pd.concat([df, temp_row], ignore_index=True)
     매매기록저장(df, file_name)
-    잔고부족_특정차수_제거(Ticker, assigned_level, buy_type="공백복원예약")
 
     # 구글 시트 전송: 공백 예약 매수 체결
     _그리드_체결_일괄전송([_그리드_체결레코드(
@@ -3298,11 +3240,13 @@ def 시작시_매수기준_요약(Ticker: str, 현재가: float = 0.0) -> str:
     grid = trade_config[Ticker].get("grid_config", GRID_TEMPLATE)
     rebase_A = 쿨링_rebase_앵커조회(Ticker)
 
-    # 1) 다음 매도 목표가 계산 (미청산 포지션 중 가격 상승 시 가장 먼저 도달하는 최우선 매도 목표가)
+    # 1) 다음 매도 목표가 계산 (실매수 우선, 없으면 더미 후보 표시)
     sell_item = None
     if not 미청산.empty:
+        실매수_미청산_init = 미청산[실매수_마스크(미청산)]
+        매도후보_원본 = 실매수_미청산_init if not 실매수_미청산_init.empty else 미청산
         매도_후보 = []
-        for _, row in 미청산.iterrows():
+        for _, row in 매도후보_원본.iterrows():
             try:
                 c_차수 = int(row["차수"])
                 c_매수가 = float(row["매수가"])
@@ -3312,24 +3256,23 @@ def 시작시_매수기준_요약(Ticker: str, 현재가: float = 0.0) -> str:
                     "차수": c_차수,
                     "매수가": c_매수가,
                     "간격": c_간격,
-                    "목표가": c_목표가
+                    "목표가": c_목표가,
+                    "is_dummy": 더미행_여부(row),
                 })
             except Exception:
                 continue
 
         if 매도_후보:
             다음_매도 = min(매도_후보, key=lambda x: x["목표가"])
+            dummy_tag = " [더미]" if 다음_매도.get("is_dummy") else ""
             sell_item = {
                 "price": 다음_매도["목표가"],
-                "text": f"📈 *{sym} 다음 매도 목표가*: `{다음_매도['목표가']:.6f} USDT` ({다음_매도['차수']}차, {다음_매도['간격']:+.2f}%)",
+                "text": f"📈 *{sym} 다음 매도 목표가*: `{다음_매도['목표가']:.6f} USDT` ({다음_매도['차수']}차{dummy_tag}, {다음_매도['간격']:+.2f}%)",
                 "order": 1
             }
 
-    # 2) 다음 매수 차수 판별
+    # 2) 다음 매수 차수 판별 (단일 원장 df 기준: 실매수·더미 모두 점유 차수로 인식)
     다음차수: Optional[int] = None
-    open_lvls_init = 미청산["차수"] if not 미청산.empty else pd.Series(dtype=int)
-    max_open_lvl_init = int(open_lvls_init.max()) if not open_lvls_init.empty else 0
-    # 대기 중인 공백 복원 예약 차수 및 이미 체결된 공백 복원 예약/바닥 Rebase 더미 차수 식별
     has_gap_orders_init, next_gap_lvl_init, next_gap_px_init, pending_gap_lvls_init = 공백복원_예약차수_조회(Ticker)
 
     for 차수 in sorted(grid.keys()):
@@ -3339,19 +3282,15 @@ def 시작시_매수기준_요약(Ticker: str, 현재가: float = 0.0) -> str:
         if 차수 == 1:
             다음차수 = 1
             break
-        # 공백 복원 예약 대기 중이면 대기 중인 예약 차수 및 이미 가상 기록된 공백예약/바닥Rebase 더미 차수는 건너뜀
+        # 공백 복원 예약 대기 중이면 대기 중인 예약 차수는 건너뜀
         if has_gap_orders_init and (
             차수 in pending_gap_lvls_init
             or (next_gap_lvl_init > 0 and 차수 <= next_gap_lvl_init)
-            or 잔고부족_가상차수_조회(Ticker, 차수, include_gap_reserve=True, buy_type="공백복원예약") is not None
         ):
-            continue
-        if 잔고부족_가상차수_조회(Ticker, 차수, include_gap_reserve=False) is not None:
             continue
         prev_open = 미청산[미청산["차수"] == 차수 - 1] if not 미청산.empty else pd.DataFrame()
         if prev_open.empty:
-            v_prev = 잔고부족_가상차수_조회(Ticker, 차수 - 1)
-            if v_prev is None and not (has_gap_orders_init and (차수 - 1) == next_gap_lvl_init and next_gap_px_init > 0):
+            if not (has_gap_orders_init and (차수 - 1) == next_gap_lvl_init and next_gap_px_init > 0):
                 break
         다음차수 = 차수
         break
@@ -3421,19 +3360,15 @@ def 시작시_매수기준_요약(Ticker: str, 현재가: float = 0.0) -> str:
         else:
             prev_open = 미청산[미청산["차수"] == 다음차수 - 1] if not 미청산.empty else pd.DataFrame()
             if not prev_open.empty:
-                기준가 = float(prev_open.iloc[-1]["매수가"])
-                출처 = f"{다음차수 - 1}차 매수가"
+                prev_row = prev_open.iloc[-1]
+                기준가 = float(prev_row["매수가"])
+                출처 = f"{다음차수 - 1}차 더미매수가" if 더미행_여부(prev_row) else f"{다음차수 - 1}차 매수가"
+            elif has_gap_orders_init and (다음차수 - 1) == next_gap_lvl_init and next_gap_px_init > 0:
+                기준가 = float(next_gap_px_init)
+                출처 = f"{다음차수 - 1}차 공백예약가"
             else:
-                v_prev = 잔고부족_가상차수_조회(Ticker, 다음차수 - 1)
-                if v_prev is not None:
-                    기준가 = float(v_prev["price"])
-                    출처 = f"{다음차수 - 1}차 가상기준가"
-                elif has_gap_orders_init and (다음차수 - 1) == next_gap_lvl_init and next_gap_px_init > 0:
-                    기준가 = float(next_gap_px_init)
-                    출처 = f"{다음차수 - 1}차 공백예약가"
-                else:
-                    기준가 = 0.0
-                    출처 = f"{다음차수 - 1}차 기준가"
+                기준가 = 0.0
+                출처 = f"{다음차수 - 1}차 기준가"
             목표가 = 기준가 * (1 + 간격 / 100.0)
             base_item = {
                 "price": 기준가,
@@ -3470,7 +3405,8 @@ def 최근매수횟수(df: pd.DataFrame, window_sec: int) -> int:
     dates = pd.to_datetime(df["매수날짜"], errors="coerce")
     mask = dates >= cutoff
     if "매수유형" in df.columns:
-        mask = mask & (df["매수유형"].fillna("") != "공백복원예약")
+        btype_s = df["매수유형"].where(df["매수유형"].notna(), "").astype(str).str.strip()
+        mask = mask & (~btype_s.isin(["공백복원예약", "더미_공백복원예약"]))
     recent = df.loc[mask]
     if recent.empty:
         return 0
@@ -3658,7 +3594,7 @@ def 미실현손익조회_엑셀(Ticker: str, 현재가: float) -> float:
     """
     file_name = trade_config[Ticker]["file_name"]
     df = 매매기록불러오기(file_name)
-    미청산 = df[df["매도날짜"].isnull()]
+    미청산 = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
     if 미청산.empty:
         return 0.0
 
@@ -3789,7 +3725,7 @@ def 보유금_현황_조회(Ticker: str, df: Optional[pd.DataFrame] = None) -> T
         file_name = trade_config[Ticker]["file_name"]
         df = 매매기록불러오기(file_name)
 
-    미청산 = df[df["매도날짜"].isnull()]
+    미청산 = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
     if 미청산.empty:
         현재진입 = 0.0
     else:
@@ -3832,7 +3768,7 @@ def 전체_보유금_현황_조회() -> Tuple[float, Optional[float], Optional[f
             if fp and os.path.exists(fp):
                 df = 매매기록불러오기(fp)
                 if df is not None and not df.empty:
-                    미청산 = df[df["매도날짜"].isnull()]
+                    미청산 = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
                     if not 미청산.empty:
                         총진입 += float(pd.to_numeric(미청산["매수금액"], errors="coerce").fillna(0.0).sum())
         except Exception as e:
@@ -3881,6 +3817,8 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
     file_name = trade_config[Ticker]["file_name"]
     df = 매매기록불러오기(file_name)
     미청산 = df[df["매도날짜"].isnull()]
+    실매수_미청산 = 미청산[실매수_마스크(미청산)] if not 미청산.empty else 미청산
+    더미_미청산 = 미청산[더미행_마스크(미청산)] if not 미청산.empty else 미청산
 
     청산_차수_수 = 0
     총_청산_손익 = 0.0
@@ -3889,13 +3827,15 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
     # --- 핵심: 누적값을 변수로 추적 ---
     누적_추적기 = 직전누적실현손익(df)
 
-    if 미청산.empty:
+    if 실매수_미청산.empty and 더미_미청산.empty:
         # 미청산 포지션 없는데 수익 목표 도달 (거의 누적실현만으로) → 락만 걸고 종료
         print(f"ℹ️ 미청산 포지션 없음. 누적실현만으로 목표 도달.")
     else:
         전체청산_레코드: List[Optional[Dict[str, Any]]] = []
         청산_회차 = 총수익_사이클회차_조회(Ticker)
-        for idx, row in 미청산.sort_values(by=["차수"], ascending=False).iterrows():
+        if not 실매수_미청산.empty:
+            _원장_컬럼타입_정규화(df)
+        for idx, row in 실매수_미청산.sort_values(by=["차수"], ascending=False).iterrows():
             차수 = int(row["차수"])
             매수가 = float(row["매수가"])
             매수수량 = float(row["매수수량"])
@@ -3953,10 +3893,15 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
             청산_차수_수 += 1
             총_청산_손익 += 실현손익
 
+        더미_마감_수 = _더미_미청산_일괄마감(df, 현재가, 누적_추적기, 청산유형="더미전체청산")
+        if 더미_마감_수 > 0:
+            print(f"✨ [전체청산 - 더미 일괄 마감] {Ticker} 더미 {더미_마감_수}건 수익 0.0 처리 완료", flush=True)
+
         매매기록저장(df, file_name)
-        _그리드_체결_일괄전송(전체청산_레코드)
-        # 전체 청산 시 공백 복원 예약 주문 및 더미 상태 파일도 깔끔히 초기화
-        공백복원_상태클리어(Ticker, clear_insufficient_funds=True)
+        if 전체청산_레코드:
+            _그리드_체결_일괄전송(전체청산_레코드)
+        # 전체 청산 시 공백 복원 예약 주문 상태도 깔끔히 초기화
+        공백복원_상태클리어(Ticker)
         if OFFSET_RESCUE_ENABLE and OFFSET_RESET_POOL_ON_CYCLE_CLEAR:
             _o_st = 구제적립금_상태로드(Ticker)
             _o_st["offset_pool_usdt"] = 0.0
@@ -4298,15 +4243,26 @@ def _잔고부족_매수실패_처리(
             if 비상_증거금확보_쿨링공백복원_실행(Ticker, 현재가, 차수, config, rebase_mode):
                 return
 
-    print(f"⚠️ [증거금/잔고 부족] {Ticker} {차수}차 매수 스킵 (포지션 감시 및 청산 루프는 정상 지속): {err}")
-    existing_dummy = 잔고부족_가상차수_조회(Ticker, 차수, include_gap_reserve=False)
-    is_new_dummy = existing_dummy is None
-    dummy_btype = str(existing_dummy.get("buy_type") or "일반매수") if existing_dummy else "일반매수"
-    dummy_ref_price = target_price_val if (차수 > 1 and target_price_val is not None) else 현재가
-    잔고부족_시도기록(Ticker, 차수, dummy_ref_price, buy_type=dummy_btype)
-    총시도수 = 최근_총매수시도_고유차수수(df, Ticker, BUY_COOLDOWN_WINDOW_SEC)
+    if int(차수) == 1:
+        now_ts = time.time()
+        if now_ts - _last_level1_insufficient_ts.get(Ticker, 0.0) >= 60.0:
+            _last_level1_insufficient_ts[Ticker] = now_ts
+            print(
+                f"⚠️ [1차 증거금/잔고 부족 - 원장 미기록 스킵] {Ticker} "
+                f"(입금/잔고 확보 시 즉시 1차 실매수 진입): {err}",
+                flush=True
+            )
+        return
+
+    print(f"⚠️ [증거금/잔고 부족] {Ticker} {차수}차 더미 매수 원장 기록 (트리거 현재가 {현재가:.6f}): {err}")
+    file_name = trade_config[Ticker]["file_name"]
+    df, is_new_dummy = _더미매수_원장추가(
+        df, file_name, Ticker, 차수, float(현재가), buy_type="일반매수"
+    )
+    총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
     if is_new_dummy:
-        더미매수_텔레그램알림(Ticker, 차수, 현재가, config, 총시도수, buy_type=dummy_btype)
+        더미매수_텔레그램알림(Ticker, 차수, float(현재가), config, 총시도수, buy_type="일반매수")
+        봇_상태_동기화(Ticker, 현재가=float(현재가))
 
     # 오직 40분 내 5회 급락 시에만 발동! (완만 하락형 제외)
     if BUY_COOLDOWN_ENABLE:
@@ -4403,12 +4359,11 @@ def 매수실행(Ticker: str, 현재가: float):
         if not df[(df["차수"] == 차수) & (df["매도날짜"].isnull())].empty:
             continue
 
-        # 공백 복원 예약이 대기 중일 때, 대기 중인 공백 예약 차수 및 이미 가상 기록된 공백예약 더미 차수는 일반 하향 매수 차단
+        # 공백 복원 예약이 대기 중일 때, 대기 중인 공백 예약 차수는 일반 하향 매수 차단
         # 단, 이미 복원 완료된 하단 차수 및 그 아래 차수(차수 > next_gap_level)는 정상적인 하락 매수/더미 매수 진행
         if has_pending_gap_orders and (
             차수 in pending_gap_levels
             or (next_gap_level > 0 and 차수 <= next_gap_level)
-            or 잔고부족_가상차수_조회(Ticker, 차수, include_gap_reserve=True, buy_type="공백복원예약") is not None
         ):
             continue
 
@@ -4433,20 +4388,13 @@ def 매수실행(Ticker: str, 현재가: float):
         else:
             prev_open = df[(df["차수"] == 차수 - 1) & (df["매도날짜"].isnull())]
             if prev_open.empty:
-                # 잔고 부족으로 df에 기록되지 못한 직전 가상 차수 또는 대기 중인 직전 공백 복원 예약 차수 확인
-                v_prev = 잔고부족_가상차수_조회(Ticker, 차수 - 1)
-                if v_prev is not None:
-                    기준가 = float(v_prev["price"])
-                elif has_pending_gap_orders and (차수 - 1) == next_gap_level and next_gap_target_price > 0:
+                # 대기 중인 직전 공백 복원 예약 차수 확인 (더미 차수도 원장 df에 있으므로 prev_open에서 자동 조회)
+                if has_pending_gap_orders and (차수 - 1) == next_gap_level and next_gap_target_price > 0:
                     기준가 = float(next_gap_target_price)
                 else:
                     continue
             else:
                 기준가 = float(prev_open.iloc[-1]["매수가"])
-
-            # 일반 매수 시(rebase_A가 아닐 때), 해당 차수가 최근 60초 내 이미 잔고부족으로 시도되었으면 중복 시도 스킵
-            if rebase_A is None and 잔고부족_최근기록_여부(Ticker, 차수, cooldown_sec=60):
-                continue
 
             if rebase_A is not None:
                 A = float(rebase_A)
@@ -4536,10 +4484,6 @@ def 매수실행(Ticker: str, 현재가: float):
             Ticker, order_result, fallback_price=현재가, fallback_qty=수량
         )
         매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
-        if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER"):
-            잔고부족_특정차수_제거(Ticker, 차수)
-        else:
-            잔고부족_트래커_클리어(Ticker)
 
         # rebase로 진입했으면 앵커/저점 제거 → 이후 차수는 직전 체결가 기준
         if used_rebase:
@@ -4601,7 +4545,7 @@ def 매수실행(Ticker: str, 현재가: float):
             except Exception as e:
                 print(f"[매수 텔레그램 - 총수익 추가 실패] {e}")
 
-        총시도수 = 최근_총매수시도_고유차수수(df, Ticker, BUY_COOLDOWN_WINDOW_SEC)
+        총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
         보유금라인 = 보유금_텔레그램라인(Ticker, df)
         message = (
             f"🚨*[{title_symbol}_그리드롱 진입 완료]*🚨\n"
@@ -4821,6 +4765,51 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
         if not 매도조건:
             continue
 
+        if 더미행_여부(row):
+            _원장_컬럼타입_정규화(df)
+            df.at[idx, "최고수익률"] = round(최고수익률, 4)
+            df.at[idx, "매도날짜"] = 지금()
+            df.at[idx, "매도가"] = float(현재가)
+            df.at[idx, "매도수량"] = 0.0
+            df.at[idx, "매도금액"] = 0.0
+            df.at[idx, "매도시현재가"] = float(현재가)
+            df.at[idx, "매도슬리피지%"] = 0.0
+            df.at[idx, "수수료"] = 0.0
+            df.at[idx, "실현손익"] = 0.0
+            df.at[idx, "수익률"] = 0.0
+            df.at[idx, "누적실현손익"] = 누적_추적기
+            df.at[idx, "청산유형"] = "더미청산"
+            매매기록저장(df, file_name)
+            미저장_고점변경 = False
+
+            if TRAILING_ENABLE:
+                if 라이딩종료_즉시매도:
+                    단계_태그 = "라이딩종료-즉시익절"
+                elif 라이딩_보존매도:
+                    단계_태그 = 라이딩_보존태그 or "1차-라이딩보존"
+                elif 트레일단계 > 0:
+                    단계_태그 = f"{트레일단계}차"
+                else:
+                    단계_태그 = "트레일"
+            else:
+                단계_태그 = "고정목표"
+
+            raw_btype = row["매수유형"] if "매수유형" in row.index else None
+            orig_btype = 더미_원본유형(raw_btype)
+            if DUMMY_SELL_ALERT_MODE != "OFF":
+                더미매도_텔레그램알림(
+                    Ticker, 차수, 매수가, 현재가, config,
+                    buy_type=orig_btype, 단계_태그=단계_태그
+                )
+            봇_상태_동기화(Ticker, 현재가=현재가)
+            print(
+                f"✨ [더미 청산 완료] {Ticker} 차수 {차수} ({orig_btype}) [{단계_태그}] | "
+                f"진입 {매수가:.{PRICE_LOG_DECIMALS}f} -> 청산 {현재가:.{PRICE_LOG_DECIMALS}f} "
+                f"(참고수익률 {현재수익률:+.4f}%, 실현손익 0.0000)",
+                flush=True
+            )
+            continue
+
         try:
             order_result = bitgetX.create_market_sell_order(
                 symbol=Ticker, amount=매수수량, params={"reduceOnly": True}
@@ -4842,6 +4831,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
         누적_추적기 += 실현손익
         현재누적손익 = 누적_추적기
 
+        _원장_컬럼타입_정규화(df)
         df.at[idx, "최고수익률"] = round(최고수익률, 4)
         df.at[idx, "매도날짜"] = 지금()
         df.at[idx, "매도가"] = 실제체결가
@@ -5004,7 +4994,7 @@ def 구제대상_목록조회(
             df = 매매기록불러오기(file_name)
         if df is None or df.empty:
             return []
-        open_df = df[df["매도날짜"].isnull()]
+        open_df = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
         if open_df.empty:
             return []
 
@@ -5231,20 +5221,26 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
             df.at[idx, "수익률"] = 수익률
             df.at[idx, "청산유형"] = "구제상계청산"
 
-            # 상단 하향 시프트(Top-Down Re-indexing): 1차 빈자리 방지
-            rem_open = df[df["매도날짜"].isnull()].copy()
-            reindexed_count = len(rem_open)
-            if reindexed_count > 0:
-                rem_sorted = rem_open.sort_values(
-                    by=["매수가", "매수날짜", "차수"],
-                    ascending=[False, True, True],
-                    kind="stable",
+            # 상단 하향 시프트(Top-Down Re-indexing): 실매수 0개 시 잔여 더미 일괄 마감, 아니면 전체 재정렬
+            rem_real_cnt = int((df["매도날짜"].isnull() & 실매수_마스크(df)).sum())
+            if rem_real_cnt == 0:
+                _더미_미청산_일괄마감(
+                    df, 현재가, 직전누적실현손익(df) + 실현손익, 청산유형="더미전체청산"
                 )
-                for new_lvl, r_idx in enumerate(rem_sorted.index, start=1):
-                    df.loc[r_idx, "차수"] = new_lvl
+                reindexed_count = 0
+            else:
+                rem_open = df[df["매도날짜"].isnull()].copy()
+                reindexed_count = len(rem_open)
+                if reindexed_count > 0:
+                    rem_sorted = rem_open.sort_values(
+                        by=["매수가", "매수날짜", "차수"],
+                        ascending=[False, True, True],
+                        kind="stable",
+                    )
+                    for new_lvl, r_idx in enumerate(rem_sorted.index, start=1):
+                        df.loc[r_idx, "차수"] = new_lvl
 
             매매기록저장(df, file_name)
-            잔고부족_차수_하향시프트(Ticker)
 
             reentry_until = (
                 time.time() + float(OFFSET_EMPTY_REENTRY_COOLDOWN_SEC)
@@ -5494,7 +5490,7 @@ def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: 
             continue
 
         df = 매매기록불러오기(file_name)
-        미청산 = df[df["매도날짜"].isnull()]
+        미청산 = df[df["매도날짜"].isnull() & 실매수_마스크(df)]
         if 미청산.empty:
             err_msg = "현재 미청산 보유 중인 차수가 없습니다."
             _ack_manual_cmd(cmd_id, "REJECTED", err_msg)
@@ -5559,6 +5555,7 @@ def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: 
                 continue
 
         # ── 실제 시장가 매도 실행 (reduceOnly=True) ──
+        _원장_컬럼타입_정규화(df)
         누적_추적기 = 직전누적실현손익(df)
         sold_levels: List[int] = []
         총실현손익 = 0.0
@@ -5778,6 +5775,9 @@ def _정산_데이터_집계(df: pd.DataFrame, start_dt: datetime, end_dt: datet
         "거래일수": 0, "거래일목록": set(),
     }
     if df is None or df.empty:
+        return empty_res
+    df = df[실매수_마스크(df)]
+    if df.empty:
         return empty_res
 
     b = pd.to_datetime(df.get("매수날짜"), errors="coerce")
@@ -6098,18 +6098,28 @@ def _포맷_포지션_현황_섹션() -> list:
     sec = ["━━━━━━━━━━━━━━━", "5️⃣ [현재 포지션 및 미실현 손익]"]
     for ticker in 종목코드목록:
         name = ticker.split("/")[0]
-        open_levels_cnt = 0
+        open_real_cnt = 0
+        open_dummy_cnt = 0
         try:
             cfg = trade_config.get(ticker) or {}
             fp = cfg.get("file_name")
             if fp and os.path.exists(fp):
                 _df = pd.read_excel(fp, engine="openpyxl", sheet_name=0)
-                open_levels_cnt = int(len(_df[_df["매도날짜"].isnull()]))
+                _open_df = _df[_df["매도날짜"].isnull()]
+                open_real_cnt = int(실매수_마스크(_open_df).sum())
+                open_dummy_cnt = int(더미행_마스크(_open_df).sum())
         except Exception:
             pass
 
         pos = 현재_롱포지션_현황_조회(ticker)
-        open_info = f" (미청산 {open_levels_cnt}개 차수 보유)" if open_levels_cnt > 0 else ""
+        if open_real_cnt > 0 and open_dummy_cnt > 0:
+            open_info = f" (미청산 {open_real_cnt}개 차수 보유 / 더미 {open_dummy_cnt}개)"
+        elif open_real_cnt > 0:
+            open_info = f" (미청산 {open_real_cnt}개 차수 보유)"
+        elif open_dummy_cnt > 0:
+            open_info = f" (더미 {open_dummy_cnt}개)"
+        else:
+            open_info = ""
         if pos is None:
             sec += [
                 f"📈 {name}{open_info}",
@@ -6340,9 +6350,10 @@ def 일일정산_실행(정산일: str, start_dt: datetime = None, end_dt: datet
         _엑셀캐시_갱신(fp, df)
         total_cum_daily += cum
 
-        # 종목 첫 거래일 계산 (전체 정산 일일 평균용)
-        b_dates = pd.to_datetime(df.get("매수날짜"), errors="coerce").dropna()
-        s_dates = pd.to_datetime(df.get("매도날짜"), errors="coerce").dropna()
+        # 종목 첫 거래일 계산 (전체 정산 일일 평균용 - 실매수/실매도 행만 기준)
+        real_df = df[실매수_마스크(df)]
+        b_dates = pd.to_datetime(real_df.get("매수날짜"), errors="coerce").dropna()
+        s_dates = pd.to_datetime(real_df.get("매도날짜"), errors="coerce").dropna()
         all_dates = pd.concat([b_dates, s_dates])
         if not all_dates.empty:
             t_min = all_dates.min()
@@ -6586,12 +6597,13 @@ def main_loop():
         print(f"   - 3-State 엔진: 비활성화 (기존 그리드)")
     print(f"   - 종목: {종목코드목록}", flush=True)
 
-    # 종목별 엑셀 파일 초기화 (시작 알림의 기준가 조회보다 먼저)
+    # 종목별 엑셀 파일 초기화 및 레거시 더미 이관 (시작 알림의 기준가 조회보다 먼저)
     for Ticker in 종목코드목록:
         try:
             initialize_excel_file(trade_config[Ticker]["file_name"])
+            _레거시_더미JSON_원장이관(Ticker)
         except Exception as e:
-            print(f"[파일 초기화 실패] {Ticker} / {e}")
+            print(f"[파일 초기화/더미 이관 실패] {Ticker} / {e}")
         try:
             총수익_baseline_부트스트랩(Ticker)
         except Exception as e:
@@ -6751,7 +6763,6 @@ def main_loop():
                     if sheet_logger is not None:
                         sheet_logger.request_command_poll(interval_sec=2.0 if 라이딩_중 else 30.0)
                     if 라이딩_수동매도_처리(Ticker, 현재가, 라이딩_중):
-                        더미_가상매도_감시_및_실행(Ticker, 현재가)
                         if OFFSET_RESCUE_ENABLE:
                             구제상계_청산실행(Ticker, 현재가, 라이딩_중=라이딩_중)
                         if not 총수익청산락_여부(Ticker):
@@ -6788,7 +6799,6 @@ def main_loop():
                         if TREND_RIDING_SELL_MODE in ("PROFIT_RATIO", "STEP_LOCK", "STAGE1_ONLY", "ALL"):
                             # 이익 보존선 하회 시 방어 매도 허용
                             매도발생 = 매도실행(Ticker, 현재가, riding_mode=TREND_RIDING_SELL_MODE)
-                            더미_가상매도_감시_및_실행(Ticker, 현재가)
                             if OFFSET_RESCUE_ENABLE:
                                 구제상계발생 = 구제상계_청산실행(Ticker, 현재가, 라이딩_중=True)
                         # 매도 미발생 시 매수 유지 (하단 방어), 매도 발생 시에도 상승 중 공백 복원 예약 매수는 감시
@@ -6808,7 +6818,6 @@ def main_loop():
 
                         # 2) 그리드 매도 실행 (추세 라이딩 방금 종료 시: 종료 시점 기준 +0.7% 이상 즉시 매도 / 미만 고점 초기화)
                         매도발생 = 매도실행(Ticker, 현재가, exit_riding=방금_꺾임)
-                        더미_가상매도_감시_및_실행(Ticker, 현재가)
                         구제상계발생 = False
                         if OFFSET_RESCUE_ENABLE:
                             구제상계발생 = 구제상계_청산실행(Ticker, 현재가, 라이딩_중=False)
