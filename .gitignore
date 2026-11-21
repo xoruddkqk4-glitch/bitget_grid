@@ -33,4 +33,5 @@ Thumbs.db
 .*_insufficient_funds.json
 .*_trend_riding.json
 .*_manual_sell.json
+.*_offset_rescue.json
 sheets_outbox_*.jsonl
