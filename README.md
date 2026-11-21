@@ -905,3 +905,23 @@
   - 오프라인 모의 단위 테스트(`PROFIT_RATIO` / `STEP_LOCK` 계산, 89차 리플레이 `+5.0883%` 보존선 청산, `라이딩_수동매도_처리` 4중 가드, `SheetsLogger` 명령 큐/ACK) 전체 통과
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/`) 파일 배포 및 `pkill -15` 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 재기동(PID `1589979`) 확인
   - 시작 배너(`라이딩 중 매도: [PROFIT_RATIO] 고점 +1.5% 이상 수익의 70% 보존 (미만 +0.7%)`) 및 실시간 폴링(`폴링#2160`) 정상 가동 확인
+
+## [2026-11-21 12:04] 업데이트 이력 (Commit ID: bdcaecd)
+- **수정 내용**:
+  - **1) v2.7 무손절 공백 복원 + 잔고 부족 더미 매수 자동 연동 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - 급락장 공백 발생 시 가용 잔고 한도까지만 실매수하고 부족한 차수는 강제 손절 없이 더미 매수로 자동 전환하는 `GAP_CUT_MODE = "NO_CUT_WITH_DUMMY"` 기본 모드 적용 (상위 차수 강제 손절 및 Rebase 비상 선손절 `0건` 원천 차단)
+    - `_가상_rebase_공백복원_처리()`, `_공백복원_차수배정()`, `_공백복원_다음예약_전진()`, `_잔고부족_매수실패_처리()` 신설 및 `.{safe}_insufficient_funds.json`의 `buy_type`(`"일반매수"` | `"공백복원예약"` | `"바닥Rebase"`) 유형별 격리 (`공백복원예약` 더미는 급락 쿨링 집계에서 제외)
+    - 공백 복원 종료 시점(`공백복원_상태클리어`)에는 대기 더미를 보존(`clear_insufficient_funds=False`)하고 총수익 목표 전체 청산 시에만 정리하도록 분리
+  - **2) D 전략(구제 적립금 상계 청산 / Grid Top Trimming v1.2 — `3-B HYBRID_PARTIAL`) 구현 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - **타겟 선정**: 시간·칸 이격 조건 없이 현재가 대비 손실 괴리율 `<= -50.0%`(`OFFSET_TARGET_LOSS_PCT = -50.0`) 단독 기준으로 실제 미청산 차수를 판정하며, 최상단 최고 `매수가`(`1차` → 오래된 `매수날짜`) 순으로 집중 소각
+    - **100% 적립·중단·이월 및 실자금 우선순위**: `-50%` 대상 차수 1개 이상 존재 시 하단 실익절(`그리드익절`, `라이딩수동익절`) 순수익 `100%`(`OFFSET_PROFIT_SAVE_RATIO = 1.0`)를 `.{safe}_offset_rescue.json`에 적립, 대상 0개 전환 시 중단(`0%`)·잔액 이월 (더미 가상 매도는 100% 격리, 실제 현금은 `free_usdt`에서 매수금으로 우선 사용되며 `reduceOnly=True` 소각 시 증거금을 회수)
+    - **하이브리드 부분+전량 상계 & 더스트 방어**: 전용 내림 정밀도 `_거래소_수량_내림()` 적용, 부분 최소 `MIN_OFFSET_ORDER_USDT = 10.0` / 잔여 더스트 방어 `MIN_REMAINING_DUST_USDT = 6.0` / 전량 완판 최소 `MIN_OFFSET_FULL_ORDER_USDT = 6.0` 검증, 실체결 슬리피지 반영 손실 차감
+    - **원장 행 분할 & 상단 시프트(1차 즉시매수 방지)**: 부분 체결 시 원본 행 `매수수량`/`매수금액` 감산 + 신규 청산 행(`청산유형="구제부분상계"`) 분할 기록으로 Bitget 수량 및 `총수익_계산()` 실시간 일치; 전량 완판 시 `청산유형="구제상계청산"` 마감 후 `1~(N-1)차` 상단 하향 시프트 + 일반/바닥Rebase 더미 차수 `-1` 동기화
+    - **안전 필터 & 대시보드·정산 연동**: `1시간봉 5MA` 추세 라이딩 중 소각 보류(`OFFSET_PAUSE_IN_TREND_RIDING = True`, `5-A`), 공백 예약 대기 중 `PARTIAL` 허용·`FULL` 시프트 보류(`OFFSET_PAUSE_WHEN_GAP_PENDING = True`, `4-A`), JSON 유실/손상 시 엑셀 이력 역산 자가 복원, `STATE_SYNC` `offset_rescue` 블록 탑재, `SETTLEMENT_COLUMNS` 13열(`구제상계(USDT)`) 확장 및 `_정산_데이터_집계()` 4대 축 분리(`매수건수` 분할 중복 제외)
+  - **3) 문서 아카이빙 및 `.gitignore` 보호 ([`.gitignore`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.gitignore))**:
+    - [20261121_1047_무손절_공백복원_더미매수_연동_계획서_v2.7.md](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.doc/20261121_1047_무손절_공백복원_더미매수_연동_계획서_v2.7.md) 및 [20261121_1112_D전략_구제적립금상계_그리드상단소각_설계서.md](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.doc/20261121_1112_D전략_구제적립금상계_그리드상단소각_설계서.md) 작성·보관, `.gitignore`에 `.*_offset_rescue.json` 추가
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (오류 0건)
+  - 오프라인 단위·통합 시뮬레이션 15종 전체 통과: v2.7 무손절·더미 회귀 `6/6 OK` + D 전략 통합 검증 `9/9 OK` (`test_1`~`test_9`)
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스 안전 종료(`✅ 안전 종료 완료`, 종료 알림 발송) 후 크론탭 자동 재기동(PID `1821399`), `.SOXL_USDT_USDT_offset_rescue.json` 자동 초기화 및 시작 배너(`공백 복원: 활성 [모드: NO_CUT_WITH_DUMMY]`, `D 전략(구제상계): 활성 [HYBRID_PARTIAL] 기준 -50% | 적립 100% | 부분최소 10 / 더스트 6 / 전량최소 6 USDT`) 정상 가동 확인
