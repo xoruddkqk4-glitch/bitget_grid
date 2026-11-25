@@ -946,6 +946,6 @@
     - `sheet_logger.log_trade()` (`action="DUMMY_SELL"`) 호출 시 `amount=0.0`, `pnl_pct=0.0` 대신 실제 가상 수량(`round(가상수량, 6)`)과 `pnl_pct=round(수익률, 4)` 전송 (`pnl=0.0`, `fee=0.0`, `is_dummy=True` 유지)
     - 텔레그램 알림 문구를 `가상 참고 수익률(수수료 반영)` 기준으로 동기화
 - **검증 결과**:
-  - `python -m py_compile Grid_Bitget.py` 정적 구문 검사 통과 (종료 코드 0)
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
-  - 기존 프로세스 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2148467`) 및 시작 배너 정상 가동 확인
+  - 기존 프로세스(`PID 2108649`) 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2148467`) 및 시작 배너 정상 가동 확인
