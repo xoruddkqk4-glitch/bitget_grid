@@ -935,3 +935,15 @@
   - 오프라인 모의 시나리오 테스트 `8/8` 전체 통과 (11차 더미→12차 실매수, 매도실행 통합 및 재하락 11차 실매수, `DUMMY_SELL_ALERT_MODE=OFF` 마감, 1차 잔고부족 예외, 전체청산·구제상계·수동매도·공백손절 더미 주문 0회, 정산·대시보드·쿨링집계 호환, 레거시 JSON 이관, 가상 Rebase+공백예약 복귀)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
   - 기존 프로세스(`PID 1821399`) 안전 종료(`✅ 안전 종료 완료`, 종료 알림 발송) 후 크론탭 자동 재기동(`PID 1842430`), 레거시 JSON `.SOXL_USDT_USDT_insufficient_funds.json.migrated` 이관 백업 및 시작 배너 정상 가동 확인
+
+
+## [2026-11-25 21:33] 업데이트 이력 (Commit ID: PENDING)
+- **요청 사항**:
+  - 더미 매도 발생 시 가상 수익금(USDT) 및 보유 더미 평가손익을 대시보드에서 확인할 수 있도록 봇 전송 데이터 보강
+- **수정 내용**:
+  - **그리드봇 (`Grid_Bitget.py`)**:
+    - `더미매도_텔레그램알림()`에서 가상 수량(`가상수량 = 매수금액 / entry_price`) 및 매도 수수료(설정 `수수료율`, 기본 0.06%) 반영 가상 수익률/손익 계산으로 통일
+    - `sheet_logger.log_trade()` (`action="DUMMY_SELL"`) 호출 시 `amount=0.0`, `pnl_pct=0.0` 대신 실제 가상 수량(`round(가상수량, 6)`)과 `pnl_pct=round(수익률, 4)` 전송 (`pnl=0.0`, `fee=0.0`, `is_dummy=True` 유지)
+    - 텔레그램 알림 문구를 `가상 참고 수익률(수수료 반영)` 기준으로 동기화
+- **검증 결과**:
+  - `python -m py_compile Grid_Bitget.py` 정적 구문 검사 통과 (종료 코드 0)

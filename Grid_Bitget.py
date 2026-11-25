@@ -2122,8 +2122,17 @@ def 더미매도_텔레그램알림(
     try:
         title_symbol = Ticker.split('/')[0]
         매수금액 = float(config.get("매수금액", 0.0))
-        수익률 = (현재가 / entry_price - 1.0) * 100.0 if entry_price > 0 else 0.0
-        가상손익 = 매수금액 * (수익률 / 100.0)
+        try:
+            매도수수료율 = float(config.get("수수료율", 0.0006))
+        except (TypeError, ValueError):
+            매도수수료율 = 0.0006
+        if not (0.0 <= 매도수수료율 < 0.05):
+            매도수수료율 = 0.0006
+        # 대시보드 가상손익 집계용: 가상 수량 및 수수료(매도) 반영 가상 수익률/손익
+        가상수량 = (매수금액 / entry_price) if entry_price > 0 else 0.0
+        순청산가 = 현재가 * (1.0 - 매도수수료율)
+        수익률 = (순청산가 / entry_price - 1.0) * 100.0 if entry_price > 0 else 0.0
+        가상손익 = (순청산가 - entry_price) * 가상수량 if entry_price > 0 else 0.0
         btype = 더미_원본유형(buy_type)
         type_desc = f"{btype} 더미 청산" if btype != "일반매수" else "더미 청산"
         tag_desc = f" [{단계_태그}]" if 단계_태그 else ""
@@ -2135,7 +2144,7 @@ def 더미매도_텔레그램알림(
             f"🔢 *가상 차수*: `{차수}차` ({type_desc}{tag_desc})\n"
             f"💵 *진입 시세*: `{entry_price:.6f} USDT`\n"
             f"🎯 *청산 시세*: `{현재가:.6f} USDT`\n"
-            f"✨ *가상 참고 수익률*: `{수익률:+.2f}%` (참고 `{가상손익:+.4f} USDT` / 실수익 `0.0000`)\n"
+            f"✨ *가상 참고 수익률(수수료 반영)*: `{수익률:+.2f}%` (참고 `{가상손익:+.4f} USDT` / 실수익 `0.0000`)\n"
             f"💡 *안내*: 원장 더미 청산 마감 완료 (실거래 손익 0)\n"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"━━━━━━━━━━━━━━━"
@@ -2149,10 +2158,10 @@ def 더미매도_텔레그램알림(
             symbol=Ticker,
             level=f"{차수}차",
             price=현재가,
-            amount=0.0,
+            amount=round(가상수량, 6),
             fee=0.0,
             pnl=0.0,
-            pnl_pct=0.0,
+            pnl_pct=round(수익률, 4),
             is_dummy=True,
             note=f"가상 매도 청산 ({type_desc}{tag_desc}) - 진입 {entry_price:.4f} → 청산 {현재가:.4f} | 가상참고 {수익률:+.2f}% ({가상손익:+.4f} USDT)"
         )
