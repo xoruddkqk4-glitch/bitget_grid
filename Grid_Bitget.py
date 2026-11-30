@@ -534,7 +534,7 @@ DUMMY_SELL_ALERT_MODE = "EACH"
 OFFSET_RESCUE_ENABLE = True                  # D 전략 활성화 스위치
 OFFSET_TRIM_MODE = "HYBRID_PARTIAL"          # "HYBRID_PARTIAL" (부분+전량) | "FULL_ONLY" (전량 전용)
 OFFSET_TARGET_LOSS_PCT = -50.0               # 구제 대상 손실 괴리율 단독 기준 (%)
-OFFSET_PROFIT_SAVE_RATIO = 1.0               # 구제 대상 존재 시 하단 익절 순수익 적립 비율 (1.0 = 100%)
+OFFSET_PROFIT_SAVE_RATIO = 0.5               # 구제 대상 존재 시 하단 익절 순수익 적립 비율 (0.5 = 50%)
 OFFSET_INCLUDE_MANUAL_SELL = True            # 라이딩 수동 익절 수익도 적립 반영 여부
 OFFSET_PAUSE_IN_TREND_RIDING = True          # 1시간봉 5MA 추세 라이딩 중 소각 보류 여부 (5-A)
 OFFSET_PAUSE_WHEN_GAP_PENDING = True         # 공백 복원 예약 대기 중 전량 완판+시프트만 보류 (PARTIAL 허용)
