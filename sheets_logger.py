@@ -36,7 +36,7 @@ OUTBOX_RETRY_SEC = 60            # outbox 주기적 재전송 간격
 NETWORK_DOWN_BACKOFF_SEC = 30    # 네트워크 오류 직후 이 시간 동안은 바로 outbox 로 보관
 OUTBOX_MAX_BYTES = 20 * 1024 * 1024  # outbox 파일 최대 크기(초과 시 새 항목은 보관하지 않음)
 MAX_REJECT_ATTEMPTS = 50         # 서버가 거절(인증/검증 오류)한 항목의 재시도 한도 (초과 시 .dead 파일로 이동)
-EXIT_FLUSH_SEC = 5.0             # 프로세스 종료 시 큐를 비우는 최대 대기 시간
+EXIT_FLUSH_SEC = 15.0            # 프로세스 종료 시 큐를 비우는 최대 대기 시간
 
 
 def _load_env_file(silent: bool = False) -> None:
@@ -131,6 +131,9 @@ class SheetsLogger:
         self._cmd_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._seen_cmd_ids: Dict[str, float] = {}
         self._pending_state: Optional[Dict[str, Any]] = None
+        self._in_flight: Optional[Dict[str, Any]] = None
+        self._in_flight_lock = threading.Lock()
+        self._wake_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._busy = False
@@ -354,30 +357,44 @@ class SheetsLogger:
     def _worker(self) -> None:
         last_flush = 0.0
         while not self._stop.is_set():
+            item = None
             try:
-                item = self._q.get(timeout=0.5)
+                item = self._q.get_nowait()
             except queue.Empty:
+                item = None
+
+            if item is not None:
                 self._busy = True
+                with self._in_flight_lock:
+                    self._in_flight = item
                 try:
-                    self._send_pending_state()
+                    self._process(item)
                     self._maybe_poll_commands()
-                    if time.time() - last_flush >= OUTBOX_RETRY_SEC:
-                        self._flush_outbox()
-                        last_flush = time.time()
                 except Exception as e:
                     self._log(f"백그라운드 전송 처리 오류: {e}")
                 finally:
+                    with self._in_flight_lock:
+                        self._in_flight = None
                     self._busy = False
+                    self._q.task_done()
                 continue
+
             self._busy = True
             try:
-                self._process(item)
+                self._send_pending_state()
                 self._maybe_poll_commands()
+                if time.time() - last_flush >= OUTBOX_RETRY_SEC:
+                    self._flush_outbox()
+                    last_flush = time.time()
             except Exception as e:
                 self._log(f"백그라운드 전송 처리 오류: {e}")
             finally:
                 self._busy = False
-                self._q.task_done()
+
+            if not self._q.empty() or self._pending_state is not None:
+                continue
+            self._wake_evt.wait(timeout=0.5)
+            self._wake_evt.clear()
 
     def _enqueue(self, item: Dict[str, Any]) -> bool:
         """비동기: 큐에 넣고 즉시 True 반환 / 동기: 즉시 전송하고 성공 여부 반환."""
@@ -391,6 +408,7 @@ class SheetsLogger:
             return self._process(item)
         self._ensure_worker()
         self._q.put(item)
+        self._wake_evt.set()
         return True
 
     def pending_count(self) -> int:
@@ -406,14 +424,32 @@ class SheetsLogger:
             time.sleep(0.05)
         return self._q.unfinished_tasks == 0 and self._pending_state is None and not self._busy
 
+    def flush_outbox(self) -> bool:
+        """outbox 파일에 남은 미전송 항목을 즉시 재전송합니다."""
+        if not self.webhook_url:
+            return False
+        if os.path.isfile(self.outbox_path):
+            try:
+                self._flush_outbox()
+            except Exception as e:
+                self._log(f"outbox 수동 플러시 실패: {e}")
+        return not os.path.isfile(self.outbox_path)
+
     def _shutdown(self) -> None:
-        """프로세스 종료 시: 큐를 최대 5초 비우고, 남은 체결은 outbox 에 보관."""
+        """프로세스 종료 시: 큐를 최대 EXIT_FLUSH_SEC(15초) 비우고, 남은/전송중 체결은 outbox 에 보관."""
         try:
+            flushed = True
             if self._thread is not None and self._thread.is_alive():
-                self.flush(EXIT_FLUSH_SEC)
+                flushed = self.flush(EXIT_FLUSH_SEC)
             self._stop.set()
-            if self._thread is not None:
-                self._thread.join(timeout=1.0)
+            self._wake_evt.set()
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=1.5)
+            with self._in_flight_lock:
+                in_flight = self._in_flight
+                self._in_flight = None
+            if in_flight is not None:
+                self._store(in_flight)
             # 아직 못 보낸 항목은 다음 기동 때 재전송되도록 보관
             while True:
                 try:
@@ -422,6 +458,10 @@ class SheetsLogger:
                     break
                 self._store(item)
                 self._q.task_done()
+            if self._pending_state is not None:
+                self._send_pending_state()
+            if flushed and self.webhook_url and time.time() >= self._down_until and os.path.isfile(self.outbox_path):
+                self._flush_outbox()
         except Exception:
             pass
 
@@ -614,6 +654,7 @@ class SheetsLogger:
             with self._state_lock:
                 self._pending_state = item
             self._ensure_worker()
+            self._wake_evt.set()
             return True
         except Exception as e:
             self._log(f"봇 상태 전송 준비 오류 (매매 정상 지속): {e}")
