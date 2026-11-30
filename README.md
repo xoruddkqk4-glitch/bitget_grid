@@ -949,3 +949,27 @@
   - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
   - 기존 프로세스(`PID 2108649`) 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2148467`) 및 시작 배너 정상 가동 확인
+
+## [2026-11-30 11:44] 업데이트 이력 (Commit ID: 11240bf)
+- **요청 사항**:
+  - 그리드 구제 전략(D 전략) 적립 비율(`OFFSET_PROFIT_SAVE_RATIO`)을 `1.0(100%)`에서 `0.5(50%)`로 하향 조정 (떨사오팔 전략은 기존 `1.0` 유지)
+- **수정 내용**:
+  - **그리드봇 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py#L537))**:
+    - `OFFSET_PROFIT_SAVE_RATIO = 1.0` → `0.5`로 변경 및 인라인 주석 현행화 (`(0.5 = 50%)`)
+    - 구제 대상(`-50%` 이하) 보유 중 하단 익절 순수익 발생 시 `50%`는 구제 적립금으로 적립하고, 나머지 `50%`는 계좌 순수익 및 가용 증거금으로 보존되도록 조정
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (오류 0건)
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스(`PID 2478722`) 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2486887`) 및 시작 배너(`D 전략(구제상계): 활성 [HYBRID_PARTIAL] 기준 -50% | 적립 50%`) 정상 가동 확인
+
+## [2026-11-30 11:44] 업데이트 이력 (Commit ID: 11240bf)
+- **요청 사항**:
+  - 그리드 구제 전략(D 전략) 적립 비율(`OFFSET_PROFIT_SAVE_RATIO`)을 `1.0(100%)`에서 `0.5(50%)`로 하향 조정 (떨사오팔 전략은 기존 `1.0` 유지)
+- **수정 내용**:
+  - **그리드봇 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py#L537))**:
+    - `OFFSET_PROFIT_SAVE_RATIO` 값을 `1.0` → `0.5`로 변경하고 인라인 주석을 `(0.5 = 50%)`로 현행화
+    - 구제 대상(`-50%` 이하) 보유 시 하단 그리드 익절 순수익의 `50%`만 구제 적립금으로 적립하고, 나머지 `50%`는 계좌 순수익 및 가용 증거금으로 보존하도록 조정
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0)
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스(`PID 2478722`) 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2486887`) 및 시작 배너(`D 전략(구제상계): 활성 [HYBRID_PARTIAL] 기준 -50% | 적립 50%`) 정상 가동 확인
