@@ -973,3 +973,15 @@
   - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
   - 기존 프로세스(`PID 2478722`) 안전 종료(`✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2486887`) 및 시작 배너(`D 전략(구제상계): 활성 [HYBRID_PARTIAL] 기준 -50% | 적립 50%`) 정상 가동 확인
+
+## [2026-12-01 08:35] 업데이트 이력 (Commit ID: 5a90c47)
+- **수정 내용**:
+  - **구글 시트 로거([`sheets_logger.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/sheets_logger.py)) 워커 웨이크업·종료 플러시 안정화**:
+    - `EXIT_FLUSH_SEC`를 `5.0` → `15.0`초로 상향하여 프로세스 종료 시 큐 잔여 항목 플러시 대기 시간 확보
+    - `_wake_evt` (`threading.Event`) 및 `_in_flight` / `_in_flight_lock` 도입: `_worker()`가 `get_nowait()` 기반으로 큐 항목을 우선 처리하고, 큐·상태 변경 시 즉시 기상하며, 종료(`_shutdown()`) 시 처리 중이던 `_in_flight` 항목과 `_pending_state`까지 유실 없이 outbox 보관/플러시하도록 개선
+    - 수동 outbox 재전송 메서드 `flush_outbox()` 추가
+  - **계획서 폴더 `.doc/` → `.plan/` 이관 및 규칙/스킬 경로 동기화**:
+    - 기존 `.doc/` 내 계획서 11건을 `.plan/` 폴더로 이관하고 [`AGENTS.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/AGENTS.md), [`.agents/rules/rules.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.agents/rules/rules.md), [`.agents/skills/ask/SKILL.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.agents/skills/ask/SKILL.md), [`.agents/skills/apply/SKILL.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.agents/skills/apply/SKILL.md)의 계획서 경로를 `.plan/YYYY-MM-DD_HHmm_<slug>.md` 규격으로 통일
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py sheets_logger.py` 통과 (종료 코드 0)
+  - 로컬 vs EC2 실서버(`/var/autobot/bitget_grid/sheets_logger.py`) MD5 해시 일치 확인 (`647976bf69533fab3a451af9a4b39a6b`)
