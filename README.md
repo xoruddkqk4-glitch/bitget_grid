@@ -985,3 +985,19 @@
 - **검증 결과**:
   - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py sheets_logger.py` 통과 (종료 코드 0)
   - 로컬 vs EC2 실서버(`/var/autobot/bitget_grid/sheets_logger.py`) MD5 해시 일치 확인 (`647976bf69533fab3a451af9a4b39a6b`)
+
+## [2026-12-04 13:38] 업데이트 이력 (Commit ID: 3a5afbb)
+- **요청 사항**:
+  - 구제 대상(`-50.0%` 이하) 차수가 없을 때 구제 적립금(`offset_pool_usdt`)을 보유할 필요가 없으므로, 구제 대상 0개 시 즉시 `0원` 자동 초기화(안 A) + 총수익 사이클 전체 청산 시 `0원` 초기화(안 C) 적용 및 현재 EC2 잔여 적립금 `7.071096 USDT` 0원 정리
+- **수정 내용**:
+  - **그리드봇 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - 설정 상수 반영: `OFFSET_RESET_POOL_WHEN_NO_TARGET = True` 신설, `OFFSET_RESET_POOL_ON_CYCLE_CLEAR = True` 활성화
+    - `구제적립금_대상없음_자동초기화()` 헬퍼 신설: `offset_pool_usdt <= 0` 시 조기 반환(폴링 부하 0), 구제 대상 0개 및 잔액 `> 0` 시 누적 적립·소각 통계는 100% 보존하고 `offset_pool_usdt`만 `0.0` 초기화 + `봇_상태_동기화()` 및 1회 텔레그램 안내 발송
+    - 사각지대 없는 5곳 연동: `구제적립금_적립()`, `구제상계_청산실행()`(추세 라이딩 보류·타겟 0개·전량 완판 직후), `main_loop()` 추세 라이딩 `OFF` 분기, `총수익_체크_및_청산()` 사이클 완료 후 초기화/동기화, 봇 시작 부트스트랩(시작 알림·상태 동기화 전 초기화) 및 시작 콘솔 배너 표기 보완
+    - `봇_상태_동기화()`의 `offset_rescue` 페이로드에 `reset_on_no_target`, `reset_on_cycle_clear` 플래그 추가
+  - **구현 계획서 작성**: [`.plan/2026-12-04_1327_구제적립금_대상없음시_자동초기화_계획서.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.plan/2026-12-04_1327_구제적립금_대상없음시_자동초기화_계획서.md)
+  - **EC2 기존 잔여 적립금 정리**: `/var/autobot/bitget_grid/.SOXL_USDT_USDT_offset_rescue.json` 백업(`.bak_20261204`) 후 `offset_pool_usdt`만 `7.071096` → `0.0`으로 원자적 초기화(누적 통계 `533.737957` / `526.666861` / `10` / `19` 보존)
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0) 및 AST 격리 단위 테스트 4종(`ALL_UNIT_TESTS_PASSED`) 통과
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스(`PID 2779135`) 안전 종료(`pkill -15`, `✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 2793212`), 시작 배너(`대상0개초기화 ON / 사이클초기화 ON`) 및 `.SOXL_USDT_USDT_offset_rescue.json` `offset_pool_usdt: 0.0` 정상 가동 확인
