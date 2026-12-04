@@ -543,7 +543,8 @@ MIN_REMAINING_DUST_USDT = 6.0                # 부분 상계 후 최소 잔여 �
 MIN_OFFSET_FULL_ORDER_USDT = 6.0             # 전량 완판 최소 주문 평가금액 (USDT)
 OFFSET_MAX_TRIMS_PER_POLL = 1                # 1회 폴링 당 최대 상계 청산 실행 횟수
 OFFSET_EMPTY_REENTRY_COOLDOWN_SEC = 0        # 상계 소각으로 미청산 0개 도달 시 1차 재진입 대기(초)
-OFFSET_RESET_POOL_ON_CYCLE_CLEAR = False     # 총수익 전체 청산 후 잔여 적립금 초기화 여부 (False = 이월)
+OFFSET_RESET_POOL_WHEN_NO_TARGET = True      # 구제 대상 0개 시 잔여 적립금 즉시 0원 초기화 (안 A)
+OFFSET_RESET_POOL_ON_CYCLE_CLEAR = True      # 총수익 전체 청산 후 잔여 적립금 초기화 여부 (True = 0원 초기화, 안 C)
 
 
 # ===============================
@@ -1723,6 +1724,68 @@ def 구제적립금_상태로드(Ticker: str, auto_init: bool = False) -> Dict[s
         return recovered
 
 
+def 구제적립금_대상없음_자동초기화(
+    Ticker: str,
+    현재가: float,
+    df: Optional[pd.DataFrame] = None,
+    reason: str = "",
+    send_telegram: bool = True,
+    sync: bool = True,
+) -> Tuple[bool, float]:
+    """
+    구제 대상(<= OFFSET_TARGET_LOSS_PCT)이 0개이고 offset_pool_usdt > 0일 때
+    잔여 적립금을 즉시 0.0으로 초기화합니다 (누적 적립·소각 통계는 100% 보존).
+    1초 폴링 부하 방지를 위해 offset_pool_usdt <= 0이면 엑셀 조회 없이 즉시 반환합니다.
+    """
+    if (
+        (not OFFSET_RESCUE_ENABLE)
+        or (not OFFSET_RESET_POOL_WHEN_NO_TARGET)
+        or float(현재가 or 0.0) <= 0.0
+    ):
+        return False, 0.0
+
+    st = 구제적립금_상태로드(Ticker)
+    prev_pool = float(st.get("offset_pool_usdt", 0.0))
+    if prev_pool <= 0.0:
+        return False, 0.0
+
+    targets = 구제대상_목록조회(Ticker, df, 현재가)
+    if targets:
+        return False, prev_pool
+
+    st["offset_pool_usdt"] = 0.0
+    구제적립금_상태저장(Ticker, st, sync=False)
+    if sync:
+        try:
+            봇_상태_동기화(Ticker, 현재가=현재가)
+        except Exception as e:
+            print(f"⚠️ [구제적립금 초기화 상태동기화 실패] {Ticker}: {e}", flush=True)
+
+    reason_desc = reason or "구제대상 0개"
+    print(
+        f"🧹 [구제적립금 자동초기화] {Ticker} | 사유: {reason_desc} | "
+        f"{prev_pool:.4f} → 0.0000 USDT (누적통계 보존)",
+        flush=True,
+    )
+    if send_telegram:
+        try:
+            sym = Ticker.split("/")[0]
+            telegram_alert.SendMessage(
+                f"🧹 *[{sym}_구제 적립금 자동 초기화]*\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"📊 *종목*: `{Ticker}`\n"
+                f"📝 *사유*: `{reason_desc}`\n"
+                f"💵 *현재가*: `{float(현재가):.6f} USDT`\n"
+                f"🏦 *적립금 잔액*: `{prev_pool:,.4f}` → `0.0000 USDT`\n"
+                f"ℹ️ *안내*: `누적 적립·소각 통계 및 실제 계좌 잔고는 유지됨`\n"
+                f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"━━━━━━━━━━━━━━━"
+            )
+        except Exception as e:
+            print(f"[구제적립금 초기화 텔레그램 알림 실패] {e}", flush=True)
+    return True, prev_pool
+
+
 def 구제적립금_적립(
     Ticker: str,
     실현손익: float,
@@ -1732,7 +1795,7 @@ def 구제적립금_적립(
 ) -> Tuple[float, float]:
     """
     실제 그리드 익절 순수익 발생 시 구제 대상(-50% 이하)이 1개 이상 존재하면 적립.
-    대상 0개 시 적립 중단(0%)하고 기존 offset_pool_usdt 잔액을 이월 보존합니다.
+    대상 0개 시 적립 중단(0%)하며, OFFSET_RESET_POOL_WHEN_NO_TARGET=True이면 잔여 풀을 0.0으로 초기화합니다.
     (더미 가상 매도에는 절대 연결하지 않음)
     """
     if (not OFFSET_RESCUE_ENABLE) or float(실현손익 or 0.0) <= 0.0 or float(OFFSET_PROFIT_SAVE_RATIO or 0.0) <= 0.0:
@@ -1742,6 +1805,12 @@ def 구제적립금_적립(
     st = 구제적립금_상태로드(Ticker)
     curr_pool = float(st.get("offset_pool_usdt", 0.0))
     if not targets:
+        if OFFSET_RESET_POOL_WHEN_NO_TARGET and curr_pool > 0.0:
+            reset_done, _ = 구제적립금_대상없음_자동초기화(
+                Ticker, 현재가, df=df, reason="익절 시점 구제대상 0개", sync=False
+            )
+            if reset_done:
+                return 0.0, 0.0
         return 0.0, curr_pool
 
     delta = round(float(실현손익) * float(OFFSET_PROFIT_SAVE_RATIO), 6)
@@ -1994,6 +2063,8 @@ def 봇_상태_동기화(Ticker: str, 현재가: float = 0.0):
                 "next_target_partial_needed_usdt": next_partial_needed,
                 "next_target_full_needed_usdt": next_full_needed,
                 "paused_reason": paused_reason,
+                "reset_on_no_target": bool(OFFSET_RESET_POOL_WHEN_NO_TARGET),
+                "reset_on_cycle_clear": bool(OFFSET_RESET_POOL_ON_CYCLE_CLEAR),
             },
             "trend_riding": {
                 "active": bool(t_state.get("is_riding", False)),
@@ -3911,10 +3982,22 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
             _그리드_체결_일괄전송(전체청산_레코드)
         # 전체 청산 시 공백 복원 예약 주문 상태도 깔끔히 초기화
         공백복원_상태클리어(Ticker)
-        if OFFSET_RESCUE_ENABLE and OFFSET_RESET_POOL_ON_CYCLE_CLEAR:
+
+    if OFFSET_RESCUE_ENABLE and OFFSET_RESET_POOL_ON_CYCLE_CLEAR:
+        try:
             _o_st = 구제적립금_상태로드(Ticker)
-            _o_st["offset_pool_usdt"] = 0.0
-            구제적립금_상태저장(Ticker, _o_st, sync=False)
+            _prev_o_pool = float(_o_st.get("offset_pool_usdt", 0.0))
+            if _prev_o_pool > 0.0:
+                _o_st["offset_pool_usdt"] = 0.0
+                구제적립금_상태저장(Ticker, _o_st, sync=False)
+                print(
+                    f"🧹 [구제적립금 사이클 초기화] {Ticker} | 총수익 전체청산 완료 | "
+                    f"{_prev_o_pool:.4f} → 0.0000 USDT",
+                    flush=True,
+                )
+            봇_상태_동기화(Ticker, 현재가=현재가)
+        except Exception as e:
+            print(f"⚠️ [구제적립금 사이클 초기화 실패] {Ticker}: {e}", flush=True)
 
     # 청산 후 누적 (미청산 없으면 기존 누적_추적기 = 직전누적)
     청산후_누적 = float(누적_추적기)
@@ -5140,6 +5223,8 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
     if 총수익청산락_여부(Ticker):
         return False
     if OFFSET_PAUSE_IN_TREND_RIDING and 라이딩_중:
+        if OFFSET_RESET_POOL_WHEN_NO_TARGET:
+            구제적립금_대상없음_자동초기화(Ticker, 현재가, reason="추세라이딩 중 구제대상 0개")
         return False
 
     st_init = 구제적립금_상태로드(Ticker)
@@ -5155,6 +5240,8 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
         df = 매매기록불러오기(file_name)
         targets = 구제대상_목록조회(Ticker, df, 현재가)
         if not targets:
+            if OFFSET_RESET_POOL_WHEN_NO_TARGET:
+                구제적립금_대상없음_자동초기화(Ticker, 현재가, df=df, reason="구제대상 0개")
             break
 
         st = 구제적립금_상태로드(Ticker)
@@ -5257,6 +5344,17 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
                 else None
             )
             new_st = 구제적립금_차감(Ticker, actual_loss, is_full=True, empty_reentry_until=reentry_until)
+            if OFFSET_RESET_POOL_WHEN_NO_TARGET and float(new_st.get("offset_pool_usdt", 0.0)) > 0.0:
+                _reset_after_full, _ = 구제적립금_대상없음_자동초기화(
+                    Ticker,
+                    현재가,
+                    df=df,
+                    reason="전량 상계 완판 후 구제대상 0개",
+                    send_telegram=False,
+                    sync=False,
+                )
+                if _reset_after_full:
+                    new_st = 구제적립금_상태로드(Ticker)
             shift_desc = f"1~{reindexed_count}차 시프트 완료" if reindexed_count > 0 else "전량 소각 완료 (보유 0개)"
 
             if sheet_logger is not None:
@@ -6579,7 +6677,8 @@ def main_loop():
         print(
             f"   - D 전략(구제상계): 활성 [{OFFSET_TRIM_MODE}] "
             f"기준 {OFFSET_TARGET_LOSS_PCT:g}% | 적립 {int(round(OFFSET_PROFIT_SAVE_RATIO * 100))}% | "
-            f"부분최소 {MIN_OFFSET_ORDER_USDT:g} / 더스트 {MIN_REMAINING_DUST_USDT:g} / 전량최소 {MIN_OFFSET_FULL_ORDER_USDT:g} USDT"
+            f"부분최소 {MIN_OFFSET_ORDER_USDT:g} / 더스트 {MIN_REMAINING_DUST_USDT:g} / 전량최소 {MIN_OFFSET_FULL_ORDER_USDT:g} USDT | "
+            f"대상0개초기화 {'ON' if OFFSET_RESET_POOL_WHEN_NO_TARGET else 'OFF'} / 사이클초기화 {'ON' if OFFSET_RESET_POOL_ON_CYCLE_CLEAR else 'OFF'}"
         )
     else:
         print(f"   - D 전략(구제상계): 비활성")
@@ -6607,6 +6706,7 @@ def main_loop():
     print(f"   - 종목: {종목코드목록}", flush=True)
 
     # 종목별 엑셀 파일 초기화 및 레거시 더미 이관 (시작 알림의 기준가 조회보다 먼저)
+    _init_prices: Dict[str, float] = {}
     for Ticker in 종목코드목록:
         try:
             initialize_excel_file(trade_config[Ticker]["file_name"])
@@ -6617,13 +6717,28 @@ def main_loop():
             총수익_baseline_부트스트랩(Ticker)
         except Exception as e:
             print(f"[baseline 부트스트랩 실패] {Ticker} / {e}")
+        _px_init = 0.0
+        try:
+            _px_init = 현재가조회(Ticker)
+            if _px_init > 0:
+                _init_prices[Ticker] = _px_init
+        except Exception as e:
+            print(f"[시작 시 현재가 조회 실패] {Ticker} / {e}")
         try:
             if OFFSET_RESCUE_ENABLE:
                 구제적립금_상태로드(Ticker, auto_init=True)
+                if OFFSET_RESET_POOL_WHEN_NO_TARGET and _px_init > 0:
+                    구제적립금_대상없음_자동초기화(
+                        Ticker,
+                        _px_init,
+                        reason="봇 시작 시 구제대상 0개",
+                        send_telegram=False,
+                        sync=False,
+                    )
         except Exception as e:
             print(f"[구제적립금 상태 초기화 실패] {Ticker} / {e}")
         try:
-            봇_상태_동기화(Ticker)
+            봇_상태_동기화(Ticker, 현재가=_px_init)
         except Exception as e:
             print(f"[시작 시 봇 상태 동기화 실패] {Ticker} / {e}")
 
@@ -6682,7 +6797,7 @@ def main_loop():
         profit_lines = ""
         balance_lines = ""
         for t in 종목코드목록:
-            px = 현재가조회(t)
+            px = _init_prices.get(t, 0.0) or 현재가조회(t)
             if px <= 0:
                 try:
                     _df = 매매기록불러오기(trade_config[t]["file_name"])
@@ -6810,6 +6925,8 @@ def main_loop():
                             매도발생 = 매도실행(Ticker, 현재가, riding_mode=TREND_RIDING_SELL_MODE)
                             if OFFSET_RESCUE_ENABLE:
                                 구제상계발생 = 구제상계_청산실행(Ticker, 현재가, 라이딩_중=True)
+                        elif OFFSET_RESCUE_ENABLE and OFFSET_RESET_POOL_WHEN_NO_TARGET:
+                            구제적립금_대상없음_자동초기화(Ticker, 현재가, reason="추세라이딩(OFF) 중 구제대상 0개")
                         # 매도 미발생 시 매수 유지 (하단 방어), 매도 발생 시에도 상승 중 공백 복원 예약 매수는 감시
                         if not 매도발생 and not 구제상계발생:
                             매수실행(Ticker, 현재가)
