@@ -2157,6 +2157,7 @@ def 더미매수_텔레그램알림(
             f"📉 *{조건라벨}*: `{간격_str}`\n"
             f"{누적라인}"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일실현손익_텔레그램라인(Ticker)}"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
@@ -2218,6 +2219,7 @@ def 더미매도_텔레그램알림(
             f"✨ *가상 참고 수익률(수수료 반영)*: `{수익률:+.2f}%` (참고 `{가상손익:+.4f} USDT` / 실수익 `0.0000`)\n"
             f"💡 *안내*: 원장 더미 청산 마감 완료 (실거래 손익 0)\n"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일실현손익_텔레그램라인(Ticker)}"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
@@ -2538,6 +2540,7 @@ def 쿨링공백복원_실행(
         else:
             targets_str = "   · 기준가 근접으로 예약 생략 (안전 종료)"
 
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
         msg = (
             f"🌪️ *[{title_sym}_{action_title}]*\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -2549,6 +2552,7 @@ def 쿨링공백복원_실행(
             f"⚓ *바닥 Rebase 체결*: `{rebase_level}차` (`{rebase_px:.4f} USDT`)\n"
             f"🕸️ *공백 복원 동적 예약 ({len(orders)}개 대기)*:\n{targets_str}\n"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
@@ -2883,6 +2887,7 @@ def 비상_증거금확보_쿨링공백복원_실행(
             targets_str = f"   · 1차 동적 예약가: `{first_target:.4f} USDT` (실체결가 기준 +{interval_pct}% 동적 산출 / 총 {K}회 한도)"
         else:
             targets_str = "   · 기준가 근접으로 예약 생략 (안전 종료)"
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
         msg = (
             f"🌪️ *[{title_sym}_비상 자가치유 롤다운 완료]* 🛡️\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -2895,6 +2900,7 @@ def 비상_증거금확보_쿨링공백복원_실행(
             f"⚓ *바닥 Rebase 실체결*: `{rebase_level}차` (`{실제체결가:.4f} USDT`, 슬립 `{매수슬리피지:+.4f}%`)\n"
             f"🕸️ *공백 복원 동적 예약 ({len(orders)}개 대기)*:\n{targets_str}\n"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
@@ -3253,6 +3259,7 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
             except Exception as e:
                 print(f"[예약 매수 텔레그램 - 총수익 추가 실패] {e}")
         보유금라인 = 보유금_텔레그램라인(Ticker, df)
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
 
         cfg = grid_cfg.get(assigned_level, grid_cfg.get(1, {}))
         sell_interval = float(cfg.get("매도간격", 0.7))
@@ -3273,6 +3280,7 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
             f"{손익블록}"
             f"{보유금라인}"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
         telegram_alert.SendMessage(msg)
@@ -3735,6 +3743,73 @@ def 총수익_텔레그램라인(Ticker: str, 현재가: float) -> str:
     )
 
 
+def 당일실현손익_조회(
+    Ticker: str,
+    df: Optional[pd.DataFrame] = None,
+    now_kst: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """KST 09:00 기준 당일(영업일) 실현손익 및 매도 건수 집계 (일일정산/대시보드와 동일 기준)."""
+    if df is None:
+        file_name = trade_config[Ticker]["file_name"]
+        df = 매매기록불러오기(file_name)
+
+    settlement_hour = int(globals().get("SETTLEMENT_HOUR_KST", 9))
+    now_dt = now_kst if now_kst is not None else 지금()
+    if getattr(now_dt, "tzinfo", None) is not None:
+        now_dt = now_dt.astimezone(KST).replace(tzinfo=None)
+
+    today_start = now_dt.replace(hour=settlement_hour, minute=0, second=0, microsecond=0)
+    if now_dt < today_start:
+        today_start -= timedelta(days=1)
+    today_end = today_start + timedelta(days=1)
+    return _정산_데이터_집계(df, today_start, today_end)
+
+
+def 당일실현손익_텔레그램라인(
+    Ticker: str,
+    df: Optional[pd.DataFrame] = None,
+    now_kst: Optional[datetime] = None,
+) -> str:
+    """매수·매도 텔레그램 알림에 붙이는 당일(KST 09:00~) 실현손익 요약 라인 생성."""
+    try:
+        st = 당일실현손익_조회(Ticker, df=df, now_kst=now_kst)
+        settlement_hour = int(globals().get("SETTLEMENT_HOUR_KST", 9))
+
+        def _norm(val: Any) -> float:
+            v = float(val or 0.0)
+            return 0.0 if abs(v) < 5e-5 else v
+
+        net_pnl = _norm(st.get("실현수익", 0.0))
+        sell_cnt = int(st.get("매도건수", 0) or 0)
+        grid_pnl = _norm(st.get("그리드수익", 0.0))
+        offset_cnt = int(st.get("구제상계건수", 0) or 0)
+        offset_loss = _norm(st.get("구제상계손실", 0.0))
+        gap_cnt = int(st.get("공백손절건수", 0) or 0)
+        gap_loss = _norm(st.get("공백실현손실", 0.0))
+
+        extra_parts: List[str] = []
+        has_offset = offset_cnt > 0 or abs(offset_loss) >= 5e-5
+        has_gap = gap_cnt > 0 or abs(gap_loss) >= 5e-5
+        if has_offset or has_gap:
+            extra_parts.append(f"익절 `{grid_pnl:+.4f}`")
+            if has_offset:
+                extra_parts.append(f"구제 `{offset_loss:+.4f}`")
+            if has_gap:
+                extra_parts.append(f"손절 `{gap_loss:+.4f}`")
+
+        detail = f"매도 {sell_cnt}건"
+        if extra_parts:
+            detail += " | " + " / ".join(extra_parts)
+
+        return (
+            f"📅 *당일 실현손익 ({settlement_hour:02d}:00~)*: "
+            f"`{net_pnl:+.4f} USDT` ({detail})\n"
+        )
+    except Exception as e:
+        print(f"[당일 실현손익 텔레그램라인 생성 실패] {e}", flush=True)
+        return ""
+
+
 # --- 거래소 잔고 및 보유금 현황 함수 ---
 _최근_잔여보유금_캐시: Optional[float] = None
 
@@ -4005,6 +4080,7 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
 
     # ── 5) 텔레그램 종합 알림 ──
     title_symbol = Ticker.split('/')[0]
+    당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
     try:
         telegram_alert.SendMessage(
             f"🎯 *[{title_symbol}_총 수익 목표 달성 - 전체 청산]*\n"
@@ -4021,6 +4097,7 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
             f"📌 청산 후 누적/새 baseline: `{청산후_누적:+.4f} USDT`\n"
             f"⚙️ 후속 동작: `{TOTAL_PROFIT_AFTER_LIQUIDATION}`\n"
             f"🕒 시간: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
     except Exception as e:
@@ -4639,6 +4716,7 @@ def 매수실행(Ticker: str, 현재가: float):
 
         총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
         보유금라인 = 보유금_텔레그램라인(Ticker, df)
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
         message = (
             f"🚨*[{title_symbol}_그리드롱 진입 완료]*🚨\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -4653,6 +4731,7 @@ def 매수실행(Ticker: str, 현재가: float):
             f"{손익블록}"
             f"{보유금라인}"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
 
@@ -4966,6 +5045,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
                 print(f"[매도 텔레그램 - 총수익 추가 실패] {e}")
 
         보유금라인 = 보유금_텔레그램라인(Ticker, df)
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
 
         message = (
             f"🌟[{title_symbol}_그리드롱 청산 완료]🌟\n"
@@ -4982,6 +5062,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             f"{손익블록}"
             f"{보유금라인}"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"{당일손익라인}"
             f"━━━━━━━━━━━━━━━"
         )
 
@@ -5375,6 +5456,7 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
             봇_상태_동기화(Ticker, 현재가=현재가)
 
             보유금라인 = 보유금_텔레그램라인(Ticker, df)
+            당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
             try:
                 telegram_alert.SendMessage(
                     f"🛟 *[{title_symbol}_구제 적립금 전량 상계 청산 완료]*\n"
@@ -5388,6 +5470,7 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
                     f"🔄 *상단 시프트*: `{shift_desc}`\n"
                     f"{보유금라인}"
                     f"🕒 *시간*: `{now_dt.strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                    f"{당일손익라인}"
                     f"━━━━━━━━━━━━━━━"
                 )
             except Exception as e:
@@ -5461,6 +5544,7 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
             봇_상태_동기화(Ticker, 현재가=현재가)
 
             보유금라인 = 보유금_텔레그램라인(Ticker, df)
+            당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
             try:
                 telegram_alert.SendMessage(
                     f"🛟 *[{title_symbol}_구제 적립금 부분 상계 완료]*\n"
@@ -5474,6 +5558,7 @@ def 구제상계_청산실행(Ticker: str, 현재가: float, 라이딩_중: bool
                     f"🏦 *잔여 구제 적립금*: `{new_st['offset_pool_usdt']:,.4f} USDT`\n"
                     f"{보유금라인}"
                     f"🕒 *시간*: `{now_dt.strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                    f"{당일손익라인}"
                     f"━━━━━━━━━━━━━━━"
                 )
             except Exception as e:
@@ -5801,6 +5886,7 @@ def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: 
             except Exception:
                 pass
         보유금라인 = 보유금_텔레그램라인(Ticker, df)
+        당일손익라인 = 당일실현손익_텔레그램라인(Ticker, df)
 
         try:
             telegram_alert.SendMessage(
@@ -5814,6 +5900,7 @@ def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: 
                 f"{손익블록}"
                 f"{보유금라인}"
                 f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"{당일손익라인}"
                 f"━━━━━━━━━━━━━━━"
             )
         except Exception as e:
