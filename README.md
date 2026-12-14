@@ -1026,3 +1026,19 @@
   - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0) 및 AST 격리 단위 시뮬레이션 통과 (`TELEGRAM_TESTS_OK` 4종, `GAP_SIMULATION_OK` 시나리오 A/B/C)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
   - 기존 프로세스(`PID 3526812`) 안전 종료(`pkill -15`, `✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 3529918`) 및 시작 배너(`🚀 비트겟 그리드 봇 실시간 모드 시작`) 정상 가동 확인
+
+## [2026-12-14 22:44] 업데이트 이력 (Commit ID: 756e3c5)
+- **요청 사항**:
+  - 공용 계좌를 함께 사용하는 떨사오팔(1일 1회 진입 확인)이 그리드 잔고 소진으로 매수하지 못하는 현상을 방지하기 위해, 떨사오팔 엑셀(`투자금` 시트)을 동적 연동하고 40일 고점 대비 `-40%` 여부에 따라 `1.0x`/`1.5x` + 10% 버퍼를 확보한 상태에서 그리드 부족분을 더미 매수로 전환하도록 개선 요청
+  - 텔레그램 알림의 당일 실현손익 라인에서 구제/손절이 함께 발생한 날의 불필요한 합산 `· 매도당 평균` 문구 삭제 요청
+- **수정 내용**:
+  - **그리드봇 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - 설정 상수 신설 (`EXTERNAL_RESERVE_ENABLE = True`, `EXTERNAL_RESERVE_EXCEL_PATH = "/var/autobot/bitget_Ejftkdhvkf/비트겟떨사오팔_매매기록.xlsx"`, `EXTERNAL_RESERVE_BUFFER_RATIO = 1.10`, `EXTERNAL_RESERVE_HIGH_DROP_THRESHOLD = 0.40`, `EXTERNAL_RESERVE_HIGH_DROP_MULTIPLIER = 1.5` 등)
+    - `_외부전략_40일고점_조회()`, `_외부전략_엑셀_투자금로드()`, `외부전략_유보금_조회()`, `매수가능_유보금_사전점검()` 신설 및 `거래소_USDT_잔고조회(allow_cache_fallback=True)` 확장: Bitget 일봉 60봉 중 주말 제외 최근 40평일 종가 고점 기준 `-40%` 이상 시 `1.5x`, 미만 시 `1.0x` × `1.10` 버퍼를 유보금으로 산출하고, 엑셀/40일고점/실시간 잔고 조회 실패 시 캐시 우회 없이 `SKIP_RETRY`(60초 스로틀 로그, 300초 연속 실패 시 텔레그램 경고 1회) 처리
+    - `매수실행()`, `공백복원_예약매수_감시()`, `_잔고부족_매수실패_처리()`, `_가상_rebase_공백복원_처리()`, `쿨링공백복원_실행()` 통합 연동 (`차수 == 1` 원장 미기록 스킵, `차수 >= 2` 더미 전환 및 `BUY_COOLDOWN` 집계, Rebase 유보금 차단 시 강제 손절 0건) 및 `더미매수_텔레그램알림()`, `봇_상태_동기화()`, 시작 로그·시작 텔레그램 알림 반영
+    - `당일실현손익_텔레그램라인()`에서 구제/손절 병기 시 앞쪽 합산 `· 매도당 평균` 출력 제거(순수 익절일만 유지)
+  - **구현 계획서 작성**: [`.plan/2026-12-14_2222_떨사오팔_유보금보호_더미매수연동_계획서.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.plan/2026-12-14_2222_떨사오팔_유보금보호_더미매수연동_계획서.md)
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (`COMPILE_EXIT=0`) 및 단위 시뮬레이션 7종(`ALL 7 SCENARIOS PASSED SUCCESSFULLY!`) 통과
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스(`PID 3529918`) 안전 종료(`pkill -15`, `✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 3570459`) 및 시작 배너(`떨사오팔 유보금 보호: 활성 (대상=['SOXL'], 40일고점 -40% 시 1.5x / 일반 1.0x, 버퍼 +10%)`) 정상 가동 확인
