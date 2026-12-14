@@ -535,6 +535,25 @@ GAP_MERGE_PREV_ORDERS = False
 DUMMY_SELL_ALERT_MODE = "EACH"
 
 
+# --- 타 전략(떨사오팔) 공용 계좌 유보금 보호 설정 ---
+# 📌 EXTERNAL_RESERVE_ENABLE = True
+# - True : 떨사오팔 엑셀 '투자금' 시트 × 조건부 배수(일반 1.0x / 40일 고점 대비 -40% 시 1.5x) × 1.10(10% 버퍼) 유보.
+#          (계좌 가용잔고 - 유보금 < 이번 차수 매수금액 이면 실주문 대신 더미 매수로 자동 전환)
+# - False: 기능 비활성화 (1줄 즉시 롤백용)
+EXTERNAL_RESERVE_ENABLE = True
+EXTERNAL_RESERVE_EXCEL_PATH = "/var/autobot/bitget_Ejftkdhvkf/비트겟떨사오팔_매매기록.xlsx"
+EXTERNAL_RESERVE_SHEET_NAME = "투자금"
+EXTERNAL_RESERVE_STOCK_CODES = ["SOXL"]           # 대소문자 무시 매칭, 복수 종목 확장 시 합산
+EXTERNAL_RESERVE_BUFFER_RATIO = 1.10              # 안전 버퍼 +10%
+EXTERNAL_RESERVE_HIGH_DROP_LOOKBACK_DAYS = 40     # 40거래일(평일 기준) 고점 조회 기간
+EXTERNAL_RESERVE_HIGH_DROP_FETCH_LIMIT = 60       # 주말 포함 60일봉 조회 → 최근 40평일 추출
+EXTERNAL_RESERVE_HIGH_DROP_THRESHOLD = 0.40       # 40일 고점 대비 -40% 이상 시 1.5배 (LS-Bitget 미세 괴리 보수화 시 0.38~0.39 조정 가능)
+EXTERNAL_RESERVE_HIGH_DROP_MULTIPLIER = 1.5       # 대폭락 구간 증액 배수 (일반 구간 1.0)
+EXTERNAL_RESERVE_HIGH_DROP_CACHE_SEC = 300        # 40일 고점 OHLCV 캐시 유지 시간(초, 5분)
+EXTERNAL_RESERVE_LOG_THROTTLE_SEC = 60            # 조회 실패 시 콘솔 스킵 로그 출력 간격(초)
+EXTERNAL_RESERVE_ALERT_AFTER_SEC = 300            # 연속 실패 지속 시 텔레그램 경고 발송 임계 시간(초)
+
+
 # =========================================================
 # 🛟 D 전략: 구제 적립금 상계 청산 (Grid Top Trimming v1.2)
 # =========================================================
@@ -2096,11 +2115,28 @@ def 봇_상태_동기화(Ticker: str, 현재가: float = 0.0):
             state_payload["open_lots"] = open_lots
         try:
             진입보유금_sync, 잔여보유금_sync, 총보유금_sync = 보유금_현황_조회(Ticker)
-            state_payload["balance"] = {
+            bal_payload: Dict[str, Any] = {
                 "entry_usdt": round(float(진입보유금_sync), 4),
                 "free_usdt": round(float(잔여보유금_sync), 4) if 잔여보유금_sync is not None else None,
                 "total_usdt": round(float(총보유금_sync), 4) if 총보유금_sync is not None else None
             }
+            if EXTERNAL_RESERVE_ENABLE:
+                try:
+                    res_sync, res_meta = 외부전략_유보금_조회(
+                        Ticker=Ticker, 현재가=px_ref, allow_cache_fallback=True
+                    )
+                    if res_sync is not None:
+                        bal_payload["reserve_usdt"] = round(float(res_sync), 4)
+                        bal_payload["reserve_base_invest"] = round(float(res_meta.get("base_invest", 0.0) or 0.0), 4)
+                        bal_payload["reserve_multiplier"] = round(float(res_meta.get("applied_multiplier", 1.0) or 1.0), 4)
+                        bal_payload["reserve_is_high_drop"] = bool(res_meta.get("is_high_drop", False))
+                        bal_payload["reserve_high_40d"] = round(float(res_meta.get("high_40d", 0.0) or 0.0), 4)
+                        bal_payload["reserve_drop_pct"] = round(float(res_meta.get("drop_pct", 0.0) or 0.0), 2)
+                        if 잔여보유금_sync is not None:
+                            bal_payload["effective_free_usdt"] = round(float(잔여보유금_sync) - float(res_sync), 4)
+                except Exception:
+                    pass
+            state_payload["balance"] = bal_payload
         except Exception:
             pass
         sheet_logger.log_bot_state(state_payload, strategy_name="그리드")
@@ -2114,10 +2150,11 @@ def 더미매수_텔레그램알림(
     config: Dict[str, Any],
     총시도수: int,
     buy_type: str = "일반매수",
-    status_note: str = ""
+    status_note: str = "",
+    reserve_info: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
-    증거금 부족으로 실제 매수가 불가능하여 더미 매수로 기록될 때,
+    증거금 부족(또는 타 전략 유보금 보호)으로 실제 매수가 불가능하여 더미 매수로 기록될 때,
     차수당 최초 1회 발송되는 텔레그램 안내 메시지.
     """
     try:
@@ -2125,6 +2162,26 @@ def 더미매수_텔레그램알림(
         필요금액 = float(config.get("매수금액", 0.0))
         간격 = config.get("매수간격", "")
         btype = 더미_원본유형(buy_type)
+
+        if reserve_info:
+            mode_tag = "대폭락" if reserve_info.get("is_high_drop") else "일반"
+            mult_u = float(reserve_info.get("applied_multiplier", 1.0) or 1.0)
+            reason_tag = "떨사오팔 유보금 보호"
+            note_reason_suffix = f"떨사오팔 유보금 보호 ({mode_tag} {mult_u:g}x)"
+            free_u = float(reserve_info.get("free_usdt", 0.0) or 0.0)
+            res_u = float(reserve_info.get("reserve_usdt", 0.0) or 0.0)
+            eff_u = float(reserve_info.get("effective_free", 0.0) or 0.0)
+            base_u = float(reserve_info.get("base_invest", 0.0) or 0.0)
+            drop_p = float(reserve_info.get("drop_pct", 0.0) or 0.0)
+            reserve_line = (
+                f"🛡️ *유보금 보호*: `계좌 {free_u:.2f} - 유보 {res_u:.2f}"
+                f"({base_u:g}×{mult_u:g}×{EXTERNAL_RESERVE_BUFFER_RATIO:g}, {mode_tag}/40일고점 -{drop_p:.1f}%) "
+                f"= 실효 {eff_u:.2f} USDT`\n"
+            )
+        else:
+            reason_tag = "가용 잔고 부족"
+            note_reason_suffix = "가용 잔고 부족"
+            reserve_line = ""
 
         if btype == "공백복원예약":
             유형라벨 = "공백 복원 예약 더미"
@@ -2134,7 +2191,7 @@ def 더미매수_텔레그램알림(
                 (f"🌪️ *공백 복원 현황*: {status_note}\n" if status_note else "")
                 + "ℹ️ *안내*: `공백 복원 예약 더미는 급락 쿨링 집계 제외`\n"
             )
-            note_str = f"가상 매수 진입 (공백복원예약 더미) - 가용 잔고 부족 ({간격_str})"
+            note_str = f"가상 매수 진입 (공백복원예약 더미) - {note_reason_suffix} ({간격_str})"
         elif btype == "바닥Rebase":
             유형라벨 = "바닥 Rebase 더미"
             조건라벨 = "진입 조건"
@@ -2143,7 +2200,7 @@ def 더미매수_텔레그램알림(
                 (f"🌪️ *공백 복원 현황*: {status_note}\n" if status_note else "")
                 + f"🔢 *최근 {BUY_COOLDOWN_WINDOW_SEC // 60}분 누적*: `{총시도수} / {BUY_COOLDOWN_BUY_COUNT}개` ({BUY_COOLDOWN_BUY_COUNT}개 도달 시 쿨링)\n"
             )
-            note_str = f"가상 매수 진입 (바닥Rebase 더미) - 가용 잔고 부족 ({간격_str})"
+            note_str = f"가상 매수 진입 (바닥Rebase 더미) - {note_reason_suffix} ({간격_str})"
         else:
             유형라벨 = "더미 기록"
             조건라벨 = "하락 조건"
@@ -2152,7 +2209,7 @@ def 더미매수_텔레그램알림(
                 f"🔢 *최근 {BUY_COOLDOWN_WINDOW_SEC // 60}분 누적*: "
                 f"`{총시도수} / {BUY_COOLDOWN_BUY_COUNT}개` ({BUY_COOLDOWN_BUY_COUNT}개 도달 시 쿨링)\n"
             )
-            note_str = f"가상 매수 진입 (더미 기록) - 가용 잔고 부족 ({간격_str})"
+            note_str = f"가상 매수 진입 (더미 기록) - {note_reason_suffix} ({간격_str})"
 
         msg = (
             f"⚠️ *[{title_symbol}_그리드롱 가상 매수 진입 ({유형라벨})]* ⚠️\n"
@@ -2160,7 +2217,8 @@ def 더미매수_텔레그램알림(
             f"📊 *종목*: `{Ticker}`\n"
             f"🔢 *가상 차수*: `{차수}차` ({유형라벨})\n"
             f"💵 *진입 시세*: `{현재가:.6f} USDT`\n"
-            f"💰 *필요 금액*: `{필요금액:.2f} USDT` (가용 잔고 부족)\n"
+            f"💰 *필요 금액*: `{필요금액:.2f} USDT` ({reason_tag})\n"
+            f"{reserve_line}"
             f"📉 *{조건라벨}*: `{간격_str}`\n"
             f"{누적라인}"
             f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
@@ -2357,21 +2415,31 @@ def 쿨링공백복원_실행(
     default_amount = float(trade_config[Ticker]["grid_config"].get(1, {}).get("매수금액", 100.0))
     needed_funds = default_amount * K_plan * GAP_CUT_FUNDS_BUFFER_RATIO
     free_usdt = 거래소_USDT_잔고조회()
+    reserve_usdt_gap: Optional[float] = None
+    if EXTERNAL_RESERVE_ENABLE:
+        reserve_usdt_gap, _ = 외부전략_유보금_조회(
+            Ticker=Ticker, 현재가=rebase_px, allow_cache_fallback=True
+        )
+    avail_for_grid = (
+        max(0.0, float(free_usdt) - float(reserve_usdt_gap))
+        if (free_usdt is not None and reserve_usdt_gap is not None)
+        else free_usdt
+    )
 
     should_cut = True
     cut_decision_reason = ""
 
     if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY":
         should_cut = False
-        if free_usdt is not None and default_amount > 0:
-            est_real_cnt = int(free_usdt // default_amount)
-            if free_usdt >= needed_funds:
+        if avail_for_grid is not None and default_amount > 0:
+            est_real_cnt = int(avail_for_grid // default_amount)
+            if avail_for_grid >= needed_funds:
                 cut_decision_reason = (
-                    f"무손절+더미전환 (가용 {free_usdt:.2f} >= 필요 {needed_funds:.2f} USDT, 전체 실매수 가능)"
+                    f"무손절+더미전환 (실효가용 {avail_for_grid:.2f} >= 필요 {needed_funds:.2f} USDT, 전체 실매수 가능)"
                 )
             else:
                 cut_decision_reason = (
-                    f"무손절+더미전환 (가용 {free_usdt:.2f} USDT → 약 {est_real_cnt}회 실매수, 부족분 더미 전환)"
+                    f"무손절+더미전환 (실효가용 {avail_for_grid:.2f} USDT → 약 {est_real_cnt}회 실매수, 부족분 더미 전환)"
                 )
         else:
             cut_decision_reason = "무손절+더미전환 모드 (상위 손절 0건 / 부족분 더미 전환)"
@@ -2379,13 +2447,13 @@ def 쿨링공백복원_실행(
         should_cut = False
         cut_decision_reason = "NEVER 모드 (손절 전면 금지)"
     elif GAP_CUT_MODE == "AUTO_BY_FUNDS":
-        if free_usdt is not None and free_usdt >= needed_funds:
+        if avail_for_grid is not None and avail_for_grid >= needed_funds:
             should_cut = False
-            cut_decision_reason = f"가용 잔고 충분 ({free_usdt:.2f} >= {needed_funds:.2f} USDT, 손절 스킵)"
+            cut_decision_reason = f"실효 가용 잔고 충분 ({avail_for_grid:.2f} >= {needed_funds:.2f} USDT, 손절 스킵)"
         else:
             should_cut = True
-            free_str = f"{free_usdt:.2f}" if free_usdt is not None else "조회불가"
-            cut_decision_reason = f"가용 잔고 부족 ({free_str} < {needed_funds:.2f} USDT, 슬롯/증거금 손절)"
+            free_str = f"{avail_for_grid:.2f}" if avail_for_grid is not None else "조회불가"
+            cut_decision_reason = f"실효 가용 잔고 부족 ({free_str} < {needed_funds:.2f} USDT, 슬롯/증거금 손절)"
     else:  # "ALWAYS"
         should_cut = True
         cut_decision_reason = "ALWAYS 모드 (무조건 손절)"
@@ -2545,8 +2613,13 @@ def 쿨링공백복원_실행(
             action_title = "쿨링 공백 복원 예약망 가동(무손절)"
 
         free_disp = f"`{free_usdt:.2f} USDT`" if free_usdt is not None else "`조회불가`"
-        if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY" and free_usdt is not None and default_amount > 0:
-            est_real_cnt = int(free_usdt // default_amount)
+        if free_usdt is not None and reserve_usdt_gap is not None and avail_for_grid is not None:
+            free_disp = (
+                f"`실효 {avail_for_grid:.2f} USDT` "
+                f"(계좌 `{free_usdt:.2f}` - 유보 `{reserve_usdt_gap:.2f}`)"
+            )
+        if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY" and avail_for_grid is not None and default_amount > 0:
+            est_real_cnt = int(avail_for_grid // default_amount)
             funds_line = (
                 f"💵 *가용 잔고*: {free_disp} (전체 필요 `{needed_funds:.2f} USDT` / "
                 f"현 잔고 약 `{est_real_cnt}회` 실매수 · 부족분 더미)\n"
@@ -2949,7 +3022,8 @@ def _가상_rebase_공백복원_처리(
     현재가: float,
     차수: int,
     config: Dict[str, Any],
-    rebase_mode: str = ""
+    rebase_mode: str = "",
+    reserve_info: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     [v3.0 단일 원장 통합 - 무손절 가상 Rebase 처리]
@@ -3040,7 +3114,7 @@ def _가상_rebase_공백복원_처리(
                 if is_new_dummy:
                     더미매수_텔레그램알림(
                         Ticker, rebase_level, float(현재가), config, 총시도수,
-                        buy_type="바닥Rebase", status_note=status_note
+                        buy_type="바닥Rebase", status_note=status_note, reserve_info=reserve_info
                     )
                 봇_상태_동기화(Ticker, 현재가=float(현재가))
                 print(
@@ -3055,7 +3129,8 @@ def _가상_rebase_공백복원_처리(
         now_ts = time.time()
         if now_ts - _last_level1_insufficient_ts.get(Ticker, 0.0) >= 60.0:
             _last_level1_insufficient_ts[Ticker] = now_ts
-            print(f"⚠️ [1차 Rebase 잔고 부족 - 원장 미기록 스킵] {Ticker} (잔고 확보 시 즉시 1차 진입)", flush=True)
+            skip_tag = "유보금 보호" if reserve_info else "잔고 부족"
+            print(f"⚠️ [1차 Rebase {skip_tag} - 원장 미기록 스킵] {Ticker} (잔고 확보 시 즉시 1차 진입)", flush=True)
         return
 
     df, is_new_dummy = _더미매수_원장추가(
@@ -3063,7 +3138,10 @@ def _가상_rebase_공백복원_처리(
     )
     총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
     if is_new_dummy:
-        더미매수_텔레그램알림(Ticker, 차수, float(현재가), config, 총시도수, buy_type="일반매수")
+        더미매수_텔레그램알림(
+            Ticker, 차수, float(현재가), config, 총시도수,
+            buy_type="일반매수", reserve_info=reserve_info
+        )
         봇_상태_동기화(Ticker, 현재가=float(현재가))
 
 
@@ -3195,40 +3273,50 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
         return False
 
     insufficient_err: Optional[Exception] = None
+    reserve_info: Optional[Dict[str, Any]] = None
     실제체결가 = float(현재가)
     실제수량 = 수량
     실제금액 = 수량 * float(현재가)
     매수슬리피지 = 0.0
 
-    try:
-        order_res = bitgetX.create_market_buy_order(
-            symbol=Ticker, amount=수량, params={"reduceOnly": False}
-        )
-        실제체결가, 실제수량, 실제금액 = 체결가_조회(
-            Ticker, order_res, fallback_price=현재가, fallback_qty=수량
-        )
-        매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
-    except ccxt.InsufficientFunds as e:
-        insufficient_err = e
-    except ccxt.ExchangeError as e:
-        err_msg = str(e).lower()
-        if any(k in err_msg for k in ["insufficient", "margin", "balance"]):
+    if EXTERNAL_RESERVE_ENABLE:
+        check_res = 매수가능_유보금_사전점검(Ticker, 현재가, amount_usdt)
+        if check_res["status"] == "SKIP_RETRY":
+            return False
+        if check_res["status"] == "BLOCK_DUMMY":
+            reserve_info = check_res
+            insufficient_err = RuntimeError(check_res["reason"])
+
+    if reserve_info is None:
+        try:
+            order_res = bitgetX.create_market_buy_order(
+                symbol=Ticker, amount=수량, params={"reduceOnly": False}
+            )
+            실제체결가, 실제수량, 실제금액 = 체결가_조회(
+                Ticker, order_res, fallback_price=현재가, fallback_qty=수량
+            )
+            매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
+        except ccxt.InsufficientFunds as e:
             insufficient_err = e
-        else:
+        except ccxt.ExchangeError as e:
+            err_msg = str(e).lower()
+            if any(k in err_msg for k in ["insufficient", "margin", "balance"]):
+                insufficient_err = e
+            else:
+                print(f"⚠️ [공백 복원 예약 매수 주문 실행 실패] {e}", flush=True)
+                return False
+        except Exception as e:
             print(f"⚠️ [공백 복원 예약 매수 주문 실행 실패] {e}", flush=True)
             return False
-    except Exception as e:
-        print(f"⚠️ [공백 복원 예약 매수 주문 실행 실패] {e}", flush=True)
-        return False
 
     rebase_level = int(state.get("base_level", 25))
     current_step = int(target_order.get("step", 1))
     file_name = trade_config[Ticker]["file_name"]
     df = 매매기록불러오기(file_name)
 
-    # ── 잔고 부족 시: 엑셀 원장에 수량=0 더미 매수로 기록 + 다음 예약가 동적 전진 ──
+    # ── 잔고 부족/유보금 보호 시: 엑셀 원장에 수량=0 더미 매수로 기록 + 다음 예약가 동적 전진 ──
     if insufficient_err is not None:
-        if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER"):
+        if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER") or reserve_info is not None:
             assigned_level = _공백복원_차수배정(Ticker, df, state, target_order)
             가상체결가 = float(현재가)
             df, is_new_dummy = _더미매수_원장추가(
@@ -3242,7 +3330,7 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
             if is_new_dummy:
                 더미매수_텔레그램알림(
                     Ticker, assigned_level, 가상체결가, cfg, 총시도수,
-                    buy_type="공백복원예약", status_note=status_note
+                    buy_type="공백복원예약", status_note=status_note, reserve_info=reserve_info
                 )
                 봇_상태_동기화(Ticker, 현재가=가상체결가)
             print(
@@ -3847,7 +3935,7 @@ def 당일실현손익_텔레그램라인(
             if has_gap:
                 extra_parts.append(f"손절 `{gap_loss:+.4f}`")
 
-        if sell_cnt > 0:
+        if sell_cnt > 0 and not (has_offset or has_gap):
             avg_sell_pnl = _norm(net_pnl / sell_cnt)
             detail = f"매도 {sell_cnt}건 · 매도당 평균 `{avg_sell_pnl:+.4f}`"
         else:
@@ -3867,11 +3955,12 @@ def 당일실현손익_텔레그램라인(
 # --- 거래소 잔고 및 보유금 현황 함수 ---
 _최근_잔여보유금_캐시: Optional[float] = None
 
-def 거래소_USDT_잔고조회() -> Optional[float]:
+def 거래소_USDT_잔고조회(allow_cache_fallback: bool = True) -> Optional[float]:
     """
     거래소 fetch_balance로 선물 계좌의 남아있는 가용 USDT(free) 잔고 조회.
     ccxt 표준 필드 및 비트겟 v2 raw data를 탐색하여 안전하게 float로 반환.
-    API 일시 오류 시 직전 성공 캐시값을 fallback으로 사용.
+    allow_cache_fallback=True 시 API 일시 오류 때 직전 성공 캐시값을 fallback으로 사용.
+    allow_cache_fallback=False 시 실패하면 None 반환 (사전 점검 게이트용).
     """
     global _최근_잔여보유금_캐시
     try:
@@ -3919,7 +4008,320 @@ def 거래소_USDT_잔고조회() -> Optional[float]:
     except Exception as e:
         print(f"[거래소 가용 잔고 조회 실패] {e}")
 
-    return _최근_잔여보유금_캐시
+    return _최근_잔여보유금_캐시 if allow_cache_fallback else None
+
+
+# --- 외부 전략(떨사오팔) 유보금 보호 및 40일 고점 판정 헬퍼 ---
+_external_reserve_excel_cache: Dict[str, Any] = {
+    "path": None,
+    "mtime": None,
+    "invest_map": None,
+}
+_external_high40_cache: Dict[str, Dict[str, float]] = {}
+_reserve_fail_since: Dict[str, float] = {}
+_reserve_fail_last_log: Dict[str, float] = {}
+_reserve_fail_alerted: Dict[str, bool] = {}
+
+
+def _외부전략_40일고점_조회(symbol: str, allow_cache_fallback: bool = False) -> Optional[float]:
+    """
+    Bitget 일봉(1d) OHLCV에서 주말(토·일) 봉을 제외한 최근 40거래일 종가 고점 산출.
+    5분 TTL 캐시로 API 호출 부하를 최소화하며, 실패 시 allow_cache_fallback에 따라 처리.
+    """
+    now = time.time()
+    cached = _external_high40_cache.get(symbol)
+    if cached and (now - cached["time"] < float(EXTERNAL_RESERVE_HIGH_DROP_CACHE_SEC)):
+        return float(cached["high"])
+
+    try:
+        ohlcv = bitgetX.fetch_ohlcv(
+            symbol,
+            timeframe="1d",
+            limit=int(EXTERNAL_RESERVE_HIGH_DROP_FETCH_LIMIT),
+        )
+        if not ohlcv:
+            raise ValueError("1d OHLCV empty")
+
+        weekday_closes: List[float] = []
+        all_closes: List[float] = []
+        for c in ohlcv:
+            if not c or len(c) < 5 or c[0] is None or c[4] is None:
+                continue
+            try:
+                ts_sec = float(c[0]) / 1000.0
+                close_px = float(c[4])
+            except Exception:
+                continue
+            if close_px <= 0:
+                continue
+            all_closes.append(close_px)
+            if datetime.fromtimestamp(ts_sec, tz=timezone.utc).weekday() < 5:
+                weekday_closes.append(close_px)
+
+        lookback = max(1, int(EXTERNAL_RESERVE_HIGH_DROP_LOOKBACK_DAYS))
+        target_closes = weekday_closes[-lookback:] if weekday_closes else all_closes[-lookback:]
+        if not target_closes:
+            raise ValueError("valid close prices empty")
+
+        high_40d = float(max(target_closes))
+        if high_40d <= 0:
+            raise ValueError(f"invalid high_40d={high_40d}")
+
+        _external_high40_cache[symbol] = {"time": now, "high": high_40d}
+        return high_40d
+    except Exception as e:
+        print(f"[외부전략 40일 고점 조회 실패] {symbol} / {e}")
+        if allow_cache_fallback and cached and float(cached.get("high", 0.0) or 0.0) > 0:
+            return float(cached["high"])
+        return None
+
+
+def _외부전략_엑셀_투자금로드(allow_cache_fallback: bool = False) -> Tuple[Optional[Dict[str, float]], str]:
+    """
+    떨사오팔 엑셀 '투자금' 시트를 mtime 캐시와 read_only=True로 읽어 종목별 투자금 dict 반환.
+    """
+    path = EXTERNAL_RESERVE_EXCEL_PATH
+    cached_map = _external_reserve_excel_cache.get("invest_map")
+    try:
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError(f"엑셀 파일 없음: {path}")
+
+        mtime = os.path.getmtime(path)
+        if (
+            _external_reserve_excel_cache.get("path") == path
+            and _external_reserve_excel_cache.get("mtime") == mtime
+            and isinstance(cached_map, dict)
+            and cached_map
+        ):
+            return dict(cached_map), ""
+
+        target_codes = {
+            str(c).strip().upper()
+            for c in (EXTERNAL_RESERVE_STOCK_CODES or [])
+            if str(c).strip()
+        }
+        if not target_codes:
+            raise ValueError("EXTERNAL_RESERVE_STOCK_CODES 비어 있음")
+
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            if EXTERNAL_RESERVE_SHEET_NAME not in wb.sheetnames:
+                raise ValueError(f"시트 '{EXTERNAL_RESERVE_SHEET_NAME}' 없음")
+            ws = wb[EXTERNAL_RESERVE_SHEET_NAME]
+            invest_map: Dict[str, float] = {}
+            for row in ws.iter_rows(min_row=2, values_only=True):
+                if not row or len(row) < 2:
+                    continue
+                raw_code = row[0]
+                if raw_code is None:
+                    continue
+                code = str(raw_code).strip().upper()
+                if code not in target_codes:
+                    continue
+
+                raw_val = row[1]
+                if (raw_val is None or str(raw_val).strip() == "") and len(row) >= 6:
+                    raw_val = row[5]
+                try:
+                    val = float(raw_val)
+                except Exception:
+                    continue
+                if math.isfinite(val) and val > 0:
+                    invest_map[code] = val
+        finally:
+            wb.close()
+
+        missing_codes = sorted(target_codes - set(invest_map.keys()))
+        if missing_codes:
+            raise ValueError(f"대상 종목 투자금 누락/비정상: {missing_codes}")
+
+        _external_reserve_excel_cache["path"] = path
+        _external_reserve_excel_cache["mtime"] = mtime
+        _external_reserve_excel_cache["invest_map"] = dict(invest_map)
+        return dict(invest_map), ""
+    except Exception as e:
+        err_msg = str(e)
+        if allow_cache_fallback and isinstance(cached_map, dict) and cached_map:
+            return dict(cached_map), err_msg
+        return None, err_msg
+
+
+def 외부전략_유보금_조회(
+    Ticker: str = "",
+    현재가: float = 0.0,
+    allow_cache_fallback: bool = False,
+) -> Tuple[Optional[float], Dict[str, Any]]:
+    """
+    떨사오팔 '투자금' 시트와 40거래일 고점 대비 -40% 여부를 결합해 보호 유보금(USDT) 산출.
+    - 일반 구간(< -40%): sum(투자금 × 1.0) × 1.10
+    - 대폭락 구간(>= -40%): sum(투자금 × 1.5) × 1.10
+    """
+    if not EXTERNAL_RESERVE_ENABLE:
+        return 0.0, {
+            "enabled": False,
+            "reserve_usdt": 0.0,
+            "base_invest": 0.0,
+            "applied_multiplier": 1.0,
+            "is_high_drop": False,
+            "high_40d": 0.0,
+            "drop_pct": 0.0,
+            "error": "",
+        }
+
+    invest_map, excel_err = _외부전략_엑셀_투자금로드(allow_cache_fallback=allow_cache_fallback)
+    if invest_map is None:
+        return None, {"enabled": True, "error": f"떨사오팔 엑셀 조회 실패: {excel_err}"}
+
+    ticker_base = Ticker.split("/")[0].strip().upper() if Ticker else ""
+    base_invest = 0.0
+    weighted_invest = 0.0
+    any_high_drop = False
+    rep_high_40d = 0.0
+    rep_drop_pct = 0.0
+    details: Dict[str, Dict[str, Any]] = {}
+
+    for sc, inv in invest_map.items():
+        sym = Ticker if (ticker_base and ticker_base == sc and "/" in Ticker) else f"{sc}/USDT:USDT"
+        px = 0.0
+        if ticker_base == sc and float(현재가 or 0.0) > 0:
+            px = float(현재가)
+        elif float(_최근_현재가_캐시.get(sym, 0.0) or 0.0) > 0:
+            px = float(_최근_현재가_캐시.get(sym, 0.0))
+        else:
+            try:
+                px = float(현재가조회(sym) or 0.0)
+            except Exception:
+                px = 0.0
+
+        high_40d = _외부전략_40일고점_조회(sym, allow_cache_fallback=allow_cache_fallback)
+        if high_40d is None or high_40d <= 0 or px <= 0:
+            if not allow_cache_fallback:
+                return None, {
+                    "enabled": True,
+                    "error": f"40일 고점 또는 현재가 조회 실패 ({sym}: high={high_40d}, px={px})",
+                }
+            drop_ratio = 0.0
+            is_high_drop = False
+            mult = 1.0
+            high_val = float(high_40d or 0.0)
+        else:
+            drop_ratio = max(0.0, (high_40d - px) / high_40d)
+            is_high_drop = drop_ratio >= float(EXTERNAL_RESERVE_HIGH_DROP_THRESHOLD)
+            mult = float(EXTERNAL_RESERVE_HIGH_DROP_MULTIPLIER) if is_high_drop else 1.0
+            high_val = float(high_40d)
+
+        base_invest += inv
+        weighted_invest += inv * mult
+        if is_high_drop:
+            any_high_drop = True
+        if rep_high_40d <= 0 or ticker_base == sc:
+            rep_high_40d = high_val
+            rep_drop_pct = drop_ratio * 100.0
+        details[sc] = {
+            "symbol": sym,
+            "invest": inv,
+            "price": px,
+            "high_40d": high_val,
+            "drop_pct": round(drop_ratio * 100.0, 2),
+            "is_high_drop": is_high_drop,
+            "multiplier": mult,
+        }
+
+    reserve_usdt = round(weighted_invest * float(EXTERNAL_RESERVE_BUFFER_RATIO), 4)
+    applied_mult = round(weighted_invest / base_invest, 4) if base_invest > 0 else 1.0
+    return reserve_usdt, {
+        "enabled": True,
+        "reserve_usdt": reserve_usdt,
+        "base_invest": round(base_invest, 4),
+        "applied_multiplier": applied_mult,
+        "is_high_drop": any_high_drop,
+        "high_40d": round(rep_high_40d, 6),
+        "drop_pct": round(rep_drop_pct, 2),
+        "details": details,
+        "error": excel_err,
+    }
+
+
+def _유보금_실패상태_초기화(Ticker: str) -> None:
+    _reserve_fail_since.pop(Ticker, None)
+    _reserve_fail_last_log.pop(Ticker, None)
+    _reserve_fail_alerted.pop(Ticker, None)
+
+
+def _유보금_스킵_로그및경고(Ticker: str, reason: str) -> None:
+    now = time.time()
+    since = _reserve_fail_since.setdefault(Ticker, now)
+    last_log = _reserve_fail_last_log.get(Ticker, 0.0)
+    if (now - last_log) >= float(EXTERNAL_RESERVE_LOG_THROTTLE_SEC):
+        _reserve_fail_last_log[Ticker] = now
+        print(
+            f"⚠️ [유보금 사전점검 실패 - 이번 폴링 매수 스킵] {Ticker} | 사유: {reason}",
+            flush=True,
+        )
+    if (not _reserve_fail_alerted.get(Ticker, False)) and ((now - since) >= float(EXTERNAL_RESERVE_ALERT_AFTER_SEC)):
+        _reserve_fail_alerted[Ticker] = True
+        try:
+            title_sym = Ticker.split("/")[0]
+            telegram_alert.SendMessage(
+                f"🚨 *[{title_sym}_유보금 보호 조회 연속 실패]*\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"📊 *종목*: `{Ticker}`\n"
+                f"⏱ *지속 시간*: `{int(now - since)}초` 이상\n"
+                f"⚠️ *원인*: `{reason}`\n"
+                f"🛡️ *동작*: 떨사오팔 유보금 보호를 위해 복구 전까지 신규 실매수를 일시 스킵 중입니다.\n"
+                f"🕒 *시간*: `{지금().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"━━━━━━━━━━━━━━━"
+            )
+        except Exception as e:
+            print(f"[유보금 실패 경고 텔레그램 발송 실패] {e}")
+
+
+def 매수가능_유보금_사전점검(Ticker: str, 현재가: float, buy_cost_usdt: float) -> Dict[str, Any]:
+    """
+    실주문 직전 (계좌 가용 잔고 - 떨사오팔 유보금) >= 이번 차수 필요 금액 여부를 검사.
+    - status: "ALLOW" | "BLOCK_DUMMY" | "SKIP_RETRY"
+    """
+    if not EXTERNAL_RESERVE_ENABLE:
+        return {"status": "ALLOW", "enabled": False}
+
+    reserve_usdt, meta = 외부전략_유보금_조회(
+        Ticker=Ticker, 현재가=현재가, allow_cache_fallback=False
+    )
+    if reserve_usdt is None:
+        reason = str(meta.get("error") or "떨사오팔 유보금 산출 실패")
+        _유보금_스킵_로그및경고(Ticker, reason)
+        return {"status": "SKIP_RETRY", "enabled": True, "reason": reason}
+
+    free_usdt = 거래소_USDT_잔고조회(allow_cache_fallback=False)
+    if free_usdt is None:
+        reason = "Bitget 실시간 가용 잔고 조회 실패"
+        _유보금_스킵_로그및경고(Ticker, reason)
+        return {"status": "SKIP_RETRY", "enabled": True, "reason": reason}
+
+    _유보금_실패상태_초기화(Ticker)
+    effective_free = float(free_usdt) - float(reserve_usdt)
+    buy_cost = float(buy_cost_usdt)
+    if effective_free >= buy_cost:
+        return {
+            "status": "ALLOW",
+            "free_usdt": float(free_usdt),
+            "effective_free": effective_free,
+            "buy_cost": buy_cost,
+            **meta,
+        }
+
+    return {
+        "status": "BLOCK_DUMMY",
+        "free_usdt": float(free_usdt),
+        "effective_free": effective_free,
+        "buy_cost": buy_cost,
+        **meta,
+        "reason": (
+            f"떨사오팔 유보금 보호 (계좌 {free_usdt:.2f} - 유보 {reserve_usdt:.2f} "
+            f"= 실효 {effective_free:.2f} < 필요 {buy_cost:.2f} USDT)"
+        ),
+    }
 
 
 def 보유금_현황_조회(Ticker: str, df: Optional[pd.DataFrame] = None) -> Tuple[float, Optional[float], Optional[float]]:
@@ -4453,13 +4855,17 @@ def _잔고부족_매수실패_처리(
     target_price_val: Optional[float],
     used_rebase: bool,
     rebase_mode: str,
-    err: Exception
+    err: Exception,
+    reserve_info: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """매수 주문 중 잔고 부족(InsufficientFunds / ExchangeError) 발생 시 공통 폴백 처리"""
+    """매수 주문 중 잔고 부족 또는 외부전략 유보금 보호 차단 시 공통 폴백 처리"""
     if used_rebase:
-        if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER"):
-            print(f"⚠️ [Rebase 잔고 부족] 무손절 가상 Rebase 전환: {err}", flush=True)
-            _가상_rebase_공백복원_처리(Ticker, 현재가, 차수, config, rebase_mode)
+        if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER") or reserve_info is not None:
+            tag = "유보금 보호 가상 Rebase 전환" if reserve_info is not None else "무손절 가상 Rebase 전환"
+            print(f"⚠️ [Rebase {tag}] {err}", flush=True)
+            _가상_rebase_공백복원_처리(
+                Ticker, 현재가, 차수, config, rebase_mode, reserve_info=reserve_info
+            )
             return
         if GAP_RECONSTRUCTION_ENABLE:
             print(f"⚠️ [Rebase 증거금 부족] 비상 선(先)손절 자가치유 롤다운 가동: {err}", flush=True)
@@ -4470,21 +4876,26 @@ def _잔고부족_매수실패_처리(
         now_ts = time.time()
         if now_ts - _last_level1_insufficient_ts.get(Ticker, 0.0) >= 60.0:
             _last_level1_insufficient_ts[Ticker] = now_ts
+            skip_tag = "유보금 보호" if reserve_info is not None else "증거금/잔고 부족"
             print(
-                f"⚠️ [1차 증거금/잔고 부족 - 원장 미기록 스킵] {Ticker} "
+                f"⚠️ [1차 {skip_tag} - 원장 미기록 스킵] {Ticker} "
                 f"(입금/잔고 확보 시 즉시 1차 실매수 진입): {err}",
                 flush=True
             )
         return
 
-    print(f"⚠️ [증거금/잔고 부족] {Ticker} {차수}차 더미 매수 원장 기록 (트리거 현재가 {현재가:.6f}): {err}")
+    log_tag = "떨사오팔 유보금 보호" if reserve_info is not None else "증거금/잔고 부족"
+    print(f"⚠️ [{log_tag}] {Ticker} {차수}차 더미 매수 원장 기록 (트리거 현재가 {현재가:.6f}): {err}")
     file_name = trade_config[Ticker]["file_name"]
     df, is_new_dummy = _더미매수_원장추가(
         df, file_name, Ticker, 차수, float(현재가), buy_type="일반매수"
     )
     총시도수 = 최근매수횟수(df, BUY_COOLDOWN_WINDOW_SEC)
     if is_new_dummy:
-        더미매수_텔레그램알림(Ticker, 차수, float(현재가), config, 총시도수, buy_type="일반매수")
+        더미매수_텔레그램알림(
+            Ticker, 차수, float(현재가), config, 총시도수,
+            buy_type="일반매수", reserve_info=reserve_info
+        )
         봇_상태_동기화(Ticker, 현재가=float(현재가))
 
     # 오직 40분 내 5회 급락 시에만 발동! (완만 하락형 제외)
@@ -4493,18 +4904,24 @@ def _잔고부족_매수실패_처리(
             쿨링시작(Ticker)
             until = 지금() + timedelta(seconds=BUY_COOLDOWN_PAUSE_SEC)
             title_symbol = Ticker.split('/')[0]
-            if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY":
+            if GAP_CUT_MODE == "NO_CUT_WITH_DUMMY" or reserve_info is not None:
                 resume_desc = "무손절 가상 Rebase 더미 + 공백 예약 (잔고 회복 시 실매수 복귀)"
             elif GAP_CUT_MODE == "NEVER":
                 resume_desc = "손절 없이 더미 매수 추적 유지"
             else:
                 resume_desc = "비상 자가치유 롤다운 (가상 계산 ➔ 상위 손절 ➔ 증거금 확보 ➔ Rebase 실체결)"
 
+            cool_cause = (
+                "떨사오팔 유보금 보호 중 급락 연쇄 시도 감지"
+                if reserve_info is not None
+                else "증거금 부족 중 급락 연쇄 시도 감지"
+            )
+            cool_title = "유보금보호 매수 쿨링 발동" if reserve_info is not None else "비상 증거금부족 매수 쿨링 발동"
             cool_msg = (
-                f"🚨 *[{title_symbol}_비상 증거금부족 매수 쿨링 발동]* 🚨\n"
+                f"🚨 *[{title_symbol}_{cool_title}]* 🚨\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"📊 *종목*: `{Ticker}`\n"
-                f"⚠️ *원인*: 증거금 부족 중 급락 연쇄 시도 감지\n"
+                f"⚠️ *원인*: {cool_cause}\n"
                 f"🔢 *최근 {BUY_COOLDOWN_WINDOW_SEC // 60}분 고유차수*: `{총시도수}개` (기준 {BUY_COOLDOWN_BUY_COUNT}개)\n"
                 f"⏸ *매수 금지*: `{BUY_COOLDOWN_PAUSE_SEC // 60}분` (~{until.strftime('%H:%M:%S')})\n"
                 f"✅ *매도*: 계속 동작\n"
@@ -4658,11 +5075,27 @@ def 매수실행(Ticker: str, 현재가: float):
 
         has_open = not df[df["매도날짜"].isnull()].empty
         used_rebase = (rebase_A is not None) and (차수 > 1 or has_open)
+        buy_cost = float(config["매수금액"])
 
-        # Rebase 진입 시 잔고 부족 사전 점검 (모드에 따라 무손절 가상 Rebase 전환 또는 비상 선손절 롤다운 가동)
-        if used_rebase and (GAP_RECONSTRUCTION_ENABLE or GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER")):
+        수량 = USDT금액을_수량으로변환(Ticker, buy_cost, 현재가)
+        if 수량 == 0.0:
+            print(f"🚫 매수 미실행: 최소 수량 미만")
+            continue
+        _tgt_px = target_price if (차수 > 1 and "target_price" in locals()) else None
+
+        if EXTERNAL_RESERVE_ENABLE:
+            check_res = 매수가능_유보금_사전점검(Ticker, 현재가, buy_cost)
+            if check_res["status"] == "SKIP_RETRY":
+                return
+            if check_res["status"] == "BLOCK_DUMMY":
+                _잔고부족_매수실패_처리(
+                    Ticker, 현재가, 차수, config, df, _tgt_px, used_rebase, rebase_mode,
+                    RuntimeError(check_res["reason"]), reserve_info=check_res
+                )
+                return
+        elif used_rebase and (GAP_RECONSTRUCTION_ENABLE or GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER")):
+            # Rebase 진입 시 잔고 부족 사전 점검 (외부 유보금 보호 비활성 시 기존 Rebase 점검 유지)
             free_usdt = 거래소_USDT_잔고조회()
-            buy_cost = float(config["매수금액"])
             if free_usdt is not None and free_usdt < (buy_cost * 0.9):
                 if GAP_CUT_MODE in ("NO_CUT_WITH_DUMMY", "NEVER"):
                     print(
@@ -4680,11 +5113,6 @@ def 매수실행(Ticker: str, 현재가: float):
                 if 비상_증거금확보_쿨링공백복원_실행(Ticker, 현재가, 차수, config, rebase_mode):
                     break
 
-        수량 = USDT금액을_수량으로변환(Ticker, float(config["매수금액"]), 현재가)
-        if 수량 == 0.0:
-            print(f"🚫 매수 미실행: 최소 수량 미만")
-            continue
-        _tgt_px = target_price if (차수 > 1 and "target_price" in locals()) else None
         try:
             order_result = bitgetX.create_market_buy_order(
                 symbol=Ticker, amount=수량, params={"reduceOnly": False}
@@ -6823,6 +7251,14 @@ def main_loop():
         )
     else:
         print(f"   - D 전략(구제상계): 비활성")
+    if EXTERNAL_RESERVE_ENABLE:
+        print(
+            f"   - 떨사오팔 유보금 보호: 활성 (대상={EXTERNAL_RESERVE_STOCK_CODES}, "
+            f"40일고점 -{int(round(EXTERNAL_RESERVE_HIGH_DROP_THRESHOLD * 100))}% 시 {EXTERNAL_RESERVE_HIGH_DROP_MULTIPLIER:g}x / "
+            f"일반 1.0x, 버퍼 +{int(round((EXTERNAL_RESERVE_BUFFER_RATIO - 1.0) * 100))}%)"
+        )
+    else:
+        print(f"   - 떨사오팔 유보금 보호: 비활성")
     if TOTAL_PROFIT_TARGET_ENABLE:
         print(f"   - 총 수익 목표: {TOTAL_PROFIT_TARGET_USDT} USDT 도달 시 전체 청산 (소스={PROFIT_SOURCE}, 후속={TOTAL_PROFIT_AFTER_LIQUIDATION})")
     else:
@@ -6962,6 +7398,27 @@ def main_loop():
             except Exception as e:
                 print(f"[시작 알림 보유금 조회 실패] {t} / {e}")
 
+        reserve_line = ""
+        if EXTERNAL_RESERVE_ENABLE:
+            _first_t = 종목코드목록[0] if 종목코드목록 else ""
+            _first_px = _init_prices.get(_first_t, 0.0) if _first_t else 0.0
+            _res_init, _res_meta = 외부전략_유보금_조회(
+                Ticker=_first_t, 현재가=_first_px, allow_cache_fallback=True
+            )
+            if _res_init is not None:
+                _mode_lbl = "대폭락 1.5x" if _res_meta.get("is_high_drop") else "일반 1.0x"
+                reserve_line = (
+                    f"🛡️ 떨사오팔 유보금 보호: `활성` (`{_mode_lbl}` | "
+                    f"40일고점대비 `-{float(_res_meta.get('drop_pct', 0.0)):.1f}%` | "
+                    f"`{float(_res_meta.get('base_invest', 0.0)):g}×{float(_res_meta.get('applied_multiplier', 1.0)):g}×{EXTERNAL_RESERVE_BUFFER_RATIO:g} = {_res_init:.2f} USDT`)\n"
+                )
+            else:
+                reserve_line = (
+                    f"🛡️ 떨사오팔 유보금 보호: `활성 (유보금 조회 대기: {_res_meta.get('error', '파일 확인중')})`\n"
+                )
+        else:
+            reserve_line = "🛡️ 떨사오팔 유보금 보호: `비활성`\n"
+
         telegram_alert.SendMessage(
             f"🚀 *[비트겟 그리드봇 시작]*\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -6972,6 +7429,7 @@ def main_loop():
             f"{cool_line}"
             f"{gap_line}"
             f"{offset_line}"
+            f"{reserve_line}"
             f"🎯 총수익 목표: `{TOTAL_PROFIT_TARGET_USDT} USDT` / 후속 `{TOTAL_PROFIT_AFTER_LIQUIDATION}`"
             f"{' (활성)' if TOTAL_PROFIT_TARGET_ENABLE else ' (비활성)'}\n"
             f"{price_lines}"
