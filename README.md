@@ -1013,3 +1013,16 @@
   - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0) 및 AST 격리 단위 테스트 5개 시나리오 전체 통과 (`ALL 5 SCENARIOS PASSED`)
   - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
   - 기존 프로세스(`PID 3000339`) 안전 종료(`pkill -15`, `✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 3012156`) 및 시작 배너(`🚀 비트겟 그리드 봇 실시간 모드 시작`) 정상 가동 확인
+
+## [2026-12-14 10:00] 업데이트 이력 (Commit ID: dda706c)
+- **요청 사항**:
+  - 공백 복원 중첩 시 기존 최하위 보유가(`P_prev`)를 넘어 동일 가격대 중복 매수 및 중간 결번이 발생하는 문제를 1안(천장 고정)으로 개선하고, 텔레그램 하단 당일 실현손익 라인에 매도당 평균 수익금 정보를 추가 요청
+- **수정 내용**:
+  - **그리드봇 ([`Grid_Bitget.py`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/Grid_Bitget.py))**:
+    - `GAP_MERGE_PREV_ORDERS = False` 설정 상수 추가(1줄 롤백 지원) 및 `쿨링공백복원_실행()`, `비상_증거금확보_쿨링공백복원_실행()`, `_가상_rebase_공백복원_처리()` 3곳에서 중첩 시 이전 윗구간 잔여 예약(`prev_rem_count`) 합산과 천장 상향(`max(P_prev, prev_P_prev)`)을 중단하고 직전 최하위 보유가(`P_prev`)를 천장으로 고정해 현재 실제 공백(`K_new`/`K`)만 복원하도록 수정(기존 `[보완 1/3]` 자동 종료·결번 압축 가드 정상화)
+    - `당일실현손익_텔레그램라인()`에 당일 매도 1건 이상 시 `매도당 평균` 수익금 병기 및 구제 상계·공백 손절 발생 시 순수 `익절` 세부 내역에도 익절 건수·건당 평균을 함께 표시하도록 개선(매도 0건/익절 0건 `ZeroDivisionError` 방어 포함)
+  - **구현 계획서 작성**: [`.plan/2026-12-14_0946_공백복원_천장제한_및_당일실현손익_평균수익_계획서.md`](file:///c:/Users/user/Desktop/trading_buddy/06비트겟자동매매-4기/week_01-bitget_grid/.plan/2026-12-14_0946_공백복원_천장제한_및_당일실현손익_평균수익_계획서.md)
+- **검증 결과**:
+  - 로컬 정적 구문 검사 `python -m py_compile Grid_Bitget.py` 통과 (종료 코드 0) 및 AST 격리 단위 시뮬레이션 통과 (`TELEGRAM_TESTS_OK` 4종, `GAP_SIMULATION_OK` 시나리오 A/B/C)
+  - EC2 실서버(`ec2:/var/autobot/bitget_grid/Grid_Bitget.py`) 배포 및 원격 구문 검증 통과 (`REMOTE_COMPILE_OK`)
+  - 기존 프로세스(`PID 3526812`) 안전 종료(`pkill -15`, `✅ 안전 종료 완료`) 후 크론탭 자동 재기동(`PID 3529918`) 및 시작 배너(`🚀 비트겟 그리드 봇 실시간 모드 시작`) 정상 가동 확인
