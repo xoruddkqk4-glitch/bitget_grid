@@ -519,6 +519,13 @@ GAP_CUT_FUNDS_BUFFER_RATIO = 1.0
 # - 아무리 공백이 커도 1회에 최대 10개까지만 손절/복원하여 계좌 충격 완화
 MAX_GAP_CUT_LEVELS = 10
 
+# 📌 GAP_MERGE_PREV_ORDERS = False
+# - False (권장): 공백 복원 중첩 시 이전 윗구간 미소진 예약(prev_rem_count)을 합산하지 않고
+#                 직전 최하위 보유가(P_prev)를 천장으로 고정해 현재 실제 공백(K_new)만 복원.
+#                 (기존 보유 가격대 중복 매수 및 중간 결번 원천 차단, [보완 1/3] 자동 종료 가드 정상화)
+# - True        : 기존 방식 (이전 미소진 예약 합산 + 상단 천장 max(P_prev, prev_P_prev) 유지)
+GAP_MERGE_PREV_ORDERS = False
+
 
 # --- 더미(가상) 매수/매도 알림 모드 스위치 ---
 # 📌 DUMMY_SELL_ALERT_MODE = "EACH"
@@ -2344,7 +2351,7 @@ def 쿨링공백복원_실행(
         df = pd.concat([df, new_row], ignore_index=True)
         매매기록저장(df, file_name)
         return
-    K_plan = min(K_new + prev_rem_count, MAX_GAP_CUT_LEVELS)
+    K_plan = min(K_new + prev_rem_count, MAX_GAP_CUT_LEVELS) if GAP_MERGE_PREV_ORDERS else K_new
 
     # 4. 자금 충분 조건 및 손절 여부 판정 (GAP_CUT_MODE)
     default_amount = float(trade_config[Ticker]["grid_config"].get(1, {}).get("매수금액", 100.0))
@@ -2453,11 +2460,23 @@ def 쿨링공백복원_실행(
     M = len(잔여_정렬)
     for new_level, (r_idx, _) in enumerate(잔여_정렬.iterrows(), start=1):
         df.loc[r_idx, "차수"] = new_level
+    if M > 0:
+        P_prev = float(잔여_정렬.iloc[-1]["매수가"])
 
-    # 7. 바닥 Rebase 체결 차수 번호 확정 (기존 미소진 공백 예약 차수 반영: M + K_plan + 1 차수)
-    preserved_prev_gap = max(0, prev_rem_count - K_cut)
-    K_plan = min(K_new + preserved_prev_gap, MAX_GAP_CUT_LEVELS)
-    effective_P_prev = max(P_prev, prev_P_prev) if preserved_prev_gap > 0 else P_prev
+    # 7. 바닥 Rebase 체결 차수 번호 확정 (M + K_plan + 1 차수)
+    if GAP_MERGE_PREV_ORDERS:
+        preserved_prev_gap = max(0, prev_rem_count - K_cut)
+        K_plan = min(K_new + preserved_prev_gap, MAX_GAP_CUT_LEVELS)
+        effective_P_prev = max(P_prev, prev_P_prev) if preserved_prev_gap > 0 else P_prev
+    else:
+        if has_prev_gap and prev_rem_count > 0:
+            print(
+                f"ℹ️ [공백 복원 천장 고정] {Ticker} 이전 윗구간 잔여 예약 {prev_rem_count}개 폐기 "
+                f"➔ 현재 실제 공백({P_prev:.4f} → {rebase_px:.4f}, {K_new}칸)만 복원",
+                flush=True
+            )
+        K_plan = K_new
+        effective_P_prev = P_prev
     rebase_level = M + K_plan + 1
     new_row = pd.DataFrame([{
         "종목": Ticker,
@@ -2815,11 +2834,23 @@ def 비상_증거금확보_쿨링공백복원_실행(
     M = len(잔여_정렬)
     for new_level, (r_idx, _) in enumerate(잔여_정렬.iterrows(), start=1):
         df.loc[r_idx, "차수"] = new_level
+    if M > 0:
+        P_prev = float(잔여_정렬.iloc[-1]["매수가"])
 
-    # 8. 바닥 Rebase 체결 차수 번호 확정 (기존 미소진 공백 예약 차수 반영: M + total_K_plan + 1 차수)
-    preserved_prev_gap = max(0, prev_rem_count - K)
-    total_K_plan = min(K + preserved_prev_gap, MAX_GAP_CUT_LEVELS)
-    effective_P_prev = max(P_prev, prev_P_prev) if preserved_prev_gap > 0 else P_prev
+    # 8. 바닥 Rebase 체결 차수 번호 확정 (M + total_K_plan + 1 차수)
+    if GAP_MERGE_PREV_ORDERS:
+        preserved_prev_gap = max(0, prev_rem_count - K)
+        total_K_plan = min(K + preserved_prev_gap, MAX_GAP_CUT_LEVELS)
+        effective_P_prev = max(P_prev, prev_P_prev) if preserved_prev_gap > 0 else P_prev
+    else:
+        if has_prev_gap and prev_rem_count > 0:
+            print(
+                f"ℹ️ [비상 롤다운 천장 고정] {Ticker} 이전 윗구간 잔여 예약 {prev_rem_count}개 폐기 "
+                f"➔ 현재 실제 공백({P_prev:.4f} → {실제체결가:.4f}, {K}칸)만 복원",
+                flush=True
+            )
+        total_K_plan = K
+        effective_P_prev = P_prev
     rebase_level = M + total_K_plan + 1
     new_row = pd.DataFrame([{
         "종목": Ticker,
@@ -2949,15 +2980,27 @@ def _가상_rebase_공백복원_처리(
                 prev_P_prev = float(prev_gap_state.get("prev_price", 0.0) or 0.0) if has_prev_gap else 0.0
 
                 K_new = min(N - 1, MAX_GAP_CUT_LEVELS)
-                K_plan = min(K_new + prev_rem_count, MAX_GAP_CUT_LEVELS)
 
                 # 기존 미청산 차수(실매수+더미) Re-indexing (높은 매수가 순 1..M)
                 미청산_정렬 = 미청산.sort_values(by=["매수가"], ascending=False)
                 M = len(미청산_정렬)
                 for new_level, (r_idx, _) in enumerate(미청산_정렬.iterrows(), start=1):
                     df.loc[r_idx, "차수"] = new_level
+                if M > 0:
+                    P_prev = float(미청산_정렬.iloc[-1]["매수가"])
 
-                effective_P_prev = max(P_prev, prev_P_prev) if prev_rem_count > 0 else P_prev
+                if GAP_MERGE_PREV_ORDERS:
+                    K_plan = min(K_new + prev_rem_count, MAX_GAP_CUT_LEVELS)
+                    effective_P_prev = max(P_prev, prev_P_prev) if prev_rem_count > 0 else P_prev
+                else:
+                    if has_prev_gap and prev_rem_count > 0:
+                        print(
+                            f"ℹ️ [무손절 가상 Rebase 천장 고정] {Ticker} 이전 윗구간 잔여 예약 {prev_rem_count}개 폐기 "
+                            f"➔ 현재 실제 공백({P_prev:.4f} → {현재가:.4f}, {K_new}칸)만 복원",
+                            flush=True
+                        )
+                    K_plan = K_new
+                    effective_P_prev = P_prev
                 rebase_level = M + K_plan + 1
 
                 df, is_new_dummy = _더미매수_원장추가(
@@ -3781,6 +3824,7 @@ def 당일실현손익_텔레그램라인(
 
         net_pnl = _norm(st.get("실현수익", 0.0))
         sell_cnt = int(st.get("매도건수", 0) or 0)
+        grid_cnt = int(st.get("그리드건수", 0) or 0)
         grid_pnl = _norm(st.get("그리드수익", 0.0))
         offset_cnt = int(st.get("구제상계건수", 0) or 0)
         offset_loss = _norm(st.get("구제상계손실", 0.0))
@@ -3791,13 +3835,23 @@ def 당일실현손익_텔레그램라인(
         has_offset = offset_cnt > 0 or abs(offset_loss) >= 5e-5
         has_gap = gap_cnt > 0 or abs(gap_loss) >= 5e-5
         if has_offset or has_gap:
-            extra_parts.append(f"익절 `{grid_pnl:+.4f}`")
+            if grid_cnt > 0:
+                avg_grid_pnl = _norm(grid_pnl / grid_cnt)
+                extra_parts.append(
+                    f"익절 `{grid_pnl:+.4f}`({grid_cnt}건·건당 `{avg_grid_pnl:+.4f}`)"
+                )
+            else:
+                extra_parts.append(f"익절 `{grid_pnl:+.4f}`")
             if has_offset:
                 extra_parts.append(f"구제 `{offset_loss:+.4f}`")
             if has_gap:
                 extra_parts.append(f"손절 `{gap_loss:+.4f}`")
 
-        detail = f"매도 {sell_cnt}건"
+        if sell_cnt > 0:
+            avg_sell_pnl = _norm(net_pnl / sell_cnt)
+            detail = f"매도 {sell_cnt}건 · 매도당 평균 `{avg_sell_pnl:+.4f}`"
+        else:
+            detail = f"매도 {sell_cnt}건"
         if extra_parts:
             detail += " | " + " / ".join(extra_parts)
 
