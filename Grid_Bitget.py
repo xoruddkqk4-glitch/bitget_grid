@@ -465,6 +465,35 @@ TRAIL_ACTIVATE_PCT = TRAIL_STAGE2_PCT  # 하위 호환용 별칭
 # - 고점 대비 하락폭(%) — 2단계 진입 후 이만큼 빠지면 해당 차수 청산 (예: 고점 1.5% → 매도선 1.3%)
 TRAIL_DISTANCE_PCT = 0.2
 
+# --- 매도 안전장치 (2026-12-30 SOXL 호가공백 사고 대응) ---
+# 📌 MIN_SELL_PROFIT_PCT = 0.2
+# - 트레일링/라이딩 보존 매도 시 '현재 수익률'의 최소 하한(%).
+# - 순간 급등 틱으로 고점이 갱신된 직후 가격이 매수가 아래로 떨어져도
+#   본전(+왕복 수수료) 미만에서는 매도하지 않고 계속 보유합니다. (고점 기록은 유지)
+# - 왕복 수수료(약 0.08%)보다 커야 의미가 있음. 0 이하로 두면 가드 비활성.
+MIN_SELL_PROFIT_PCT = 0.2
+
+# 📌 SPIKE_TICK_PCT = 5.0
+# - 직전 정상 폴링가 대비 ±이 값(%)을 넘게 튄 틱은 '이상 틱'으로 보고
+#   해당 틱에서는 최고수익률(고점) 갱신과 트레일링/보존 매도 판정을 보류합니다.
+# - 0 이하로 두면 비활성. (매수 로직에는 적용하지 않음)
+SPIKE_TICK_PCT = 5.0
+
+# 📌 SPIKE_CONFIRM_TICKS = 3
+# - 이상 틱 이후 새 가격대가 연속 N회 폴링 유지되면 정상 시세로 인정(기준가 갱신)
+SPIKE_CONFIRM_TICKS = 3
+
+# 📌 SELL_ORDER_MODE = "LIMIT_IOC"
+# - 그리드 익절 매도(매도실행) 주문 방식
+#   "LIMIT_IOC" : 지정가 IOC (현재가 × (1 - MAX_SELL_SLIPPAGE_PCT%) 이상에서만 체결, 남는 수량 즉시 취소)
+#   "MARKET"    : 기존 시장가
+# - 총수익 전체청산 / 구제상계 / 공백복원 / 수동매도는 반드시 체결돼야 하므로 항상 시장가 유지
+SELL_ORDER_MODE = "LIMIT_IOC"
+
+# 📌 MAX_SELL_SLIPPAGE_PCT = 0.5
+# - LIMIT_IOC 지정가 = max(현재가 × (1 - 0.5%), 매수가 × (1 + MIN_SELL_PROFIT_PCT%))
+MAX_SELL_SLIPPAGE_PCT = 0.5
+
 
 # --- 매수 쿨링타임 설정 ---
 # 📌 BUY_COOLDOWN_ENABLE = True
@@ -2487,6 +2516,7 @@ def 쿨링공백복원_실행(
             total_cut_qty = float(손절대상["매수수량"].sum())
 
             sell_px = rebase_px
+            sell_qty = 0.0
             try:
                 sell_res = bitgetX.create_market_sell_order(
                     symbol=Ticker, amount=total_cut_qty, params={"reduceOnly": True}
@@ -2495,7 +2525,18 @@ def 쿨링공백복원_실행(
                     Ticker, sell_res, fallback_price=rebase_px, fallback_qty=total_cut_qty
                 )
             except Exception as e:
-                print(f"⚠️ [공백 복원 강제 손절 거래소 주문 실패 - fallback 체결가 적용] {e}", flush=True)
+                print(f"⚠️ [공백 복원 강제 손절 거래소 주문 실패] {e}", flush=True)
+            if sell_qty <= 0:
+                # 미체결/주문 실패 시 원장에 손절 기록을 남기지 않음 (유령 청산 방지)
+                print(f"⚠️ [공백 복원 강제 손절 미체결] {Ticker} → 손절 기록 생략, 보유분 유지", flush=True)
+                cut_indices = []
+                K_cut = 0
+            elif sell_qty < total_cut_qty * 0.999:
+                print(
+                    f"⚠️ [공백 복원 강제 손절 부분 체결] {Ticker} 주문 {total_cut_qty} / 체결 {sell_qty} "
+                    f"→ 원장은 전량 기록되므로 거래소 포지션과 수량을 확인하세요.",
+                    flush=True
+                )
 
             # 엑셀 손절 마감 처리
             _원장_컬럼타입_정규화(df)
@@ -2844,6 +2885,7 @@ def 비상_증거금확보_쿨링공백복원_실행(
     total_cut_qty = float(손절대상["매수수량"].sum())
 
     sell_px = P_virtual
+    sell_qty = 0.0
     try:
         sell_res = bitgetX.create_market_sell_order(
             symbol=Ticker, amount=total_cut_qty, params={"reduceOnly": True}
@@ -2852,7 +2894,17 @@ def 비상_증거금확보_쿨링공백복원_실행(
             Ticker, sell_res, fallback_price=P_virtual, fallback_qty=total_cut_qty
         )
     except Exception as e:
-        print(f"⚠️ [비상 롤다운 강제 손절 거래소 주문 실패 - fallback 체결가 적용] {e}", flush=True)
+        print(f"⚠️ [비상 롤다운 강제 손절 거래소 주문 실패] {e}", flush=True)
+    if sell_qty <= 0:
+        # 미체결/주문 실패 시 손절·바닥 매수를 모두 중단 (유령 청산 방지)
+        print(f"⚠️ [비상 롤다운 중단] {Ticker} 선손절 미체결 → 원장 변경 없음", flush=True)
+        return False
+    if sell_qty < total_cut_qty * 0.999:
+        print(
+            f"⚠️ [비상 롤다운 선손절 부분 체결] {Ticker} 주문 {total_cut_qty} / 체결 {sell_qty} "
+            f"→ 원장은 전량 기록되므로 거래소 포지션과 수량을 확인하세요.",
+            flush=True
+        )
 
     # 엑셀 손절 마감 처리
     _원장_컬럼타입_정규화(df)
@@ -2902,7 +2954,12 @@ def 비상_증거금확보_쿨링공백복원_실행(
         )
         매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
     except Exception as e:
-        print(f"⚠️ [비상 롤다운 바닥 매수 주문 실패 - fallback 체결가 적용] {e}", flush=True)
+        print(f"⚠️ [비상 롤다운 바닥 매수 주문 실패] {e}", flush=True)
+        실제체결수량 = 0.0
+    if 실제체결수량 <= 0:
+        # 미체결 매수는 원장에 기록하지 않음 (선손절 기록은 이미 저장됨)
+        print(f"⚠️ [비상 롤다운 바닥 매수 미체결] {Ticker} → Rebase 매수 기록 생략", flush=True)
+        return False
 
     # 7. 잔여 미청산 차수 Re-indexing (높은 매수가 순으로 1, 2... M 차수 부여)
     잔여 = df[df["매도날짜"].isnull()].copy()
@@ -3298,6 +3355,9 @@ def 공백복원_예약매수_감시(Ticker: str, 현재가: float) -> bool:
             실제체결가, 실제수량, 실제금액 = 체결가_조회(
                 Ticker, order_res, fallback_price=현재가, fallback_qty=수량
             )
+            if 실제수량 <= 0:
+                print(f"⚠️ [공백 복원 예약 매수 미체결] {Ticker} → 원장 기록 없이 다음 폴링 재시도", flush=True)
+                return False
             매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
         except ccxt.InsufficientFunds as e:
             insufficient_err = e
@@ -3721,29 +3781,42 @@ def 체결가_조회(Ticker: str,
               fallback_price: float,
               fallback_qty: float) -> Tuple[float, float, float]:
     """
-    시장가 주문의 '실제 평균 체결가'를 조회합니다.
+    주문의 '실제 평균 체결가 / 실제 체결수량'을 조회합니다.
 
     [동작 순서]
-    1. create_market_*_order 반환값(order_result)에서 즉시 average 확인
-       (Bitget는 보통 즉시 체결되어 average가 채워져서 반환됨)
-    2. 즉시 정보가 없으면 order_id로 fetch_order를 FILL_FETCH_RETRIES만큼 재시도
-       (각 시도 사이에 FILL_FETCH_DELAY 초 대기)
-    3. 모두 실패 시 fallback_price/fallback_qty 사용 (시장가 조회값)
+    1. create_*_order 반환값(order_result)에 전량 체결 정보가 있으면 즉시 사용
+    2. order_id로 fetch_order를 FILL_FETCH_RETRIES만큼 재시도
+       - 최종 상태(closed/canceled/expired/rejected)면 체결된 만큼만 반환
+       - 체결 0개로 끝난 주문(취소/거부)은 (fallback_price, 0.0, 0.0) 반환 → 미체결
+    3. fetch_order로 확인 불가 시 fetch_my_trades에서 같은 주문 ID 체결을 합산
+    4. 그래도 확인 불가하면 '미체결'로 간주 (2026-12-30 사고: 미체결 주문을 시세로 대신 기록하던 fallback 제거)
 
     [반환값]
     (실제체결가, 실제체결수량, 실제체결금액)
-    - 실제체결금액은 order에 cost가 있으면 그 값을, 없으면 가격×수량으로 계산
+    - 실제체결수량 <= 0 이면 호출부는 반드시 원장 기록 없이 건너뛰어야 합니다.
+    - 실제체결수량 < 주문수량 이면 부분 체결입니다.
     """
-    # 1단계: 즉시 응답에서 추출 시도
+    req_qty = float(fallback_qty or 0.0)
+    final_states = ("closed", "canceled", "cancelled", "expired", "rejected")
+
+    def _추출(o: Optional[dict]) -> Tuple[float, float, float, str]:
+        if not o:
+            return 0.0, 0.0, 0.0, ""
+        avg = float(o.get('average') or 0.0)
+        filled = float(o.get('filled') or 0.0)
+        cost = float(o.get('cost') or 0.0)
+        status = str(o.get('status') or "").lower()
+        if avg <= 0 and filled > 0 and cost > 0:
+            avg = cost / filled
+        if cost <= 0 and avg > 0 and filled > 0:
+            cost = avg * filled
+        return avg, filled, cost, status
+
+    # 1단계: 즉시 응답에서 전량 체결 확인
     if order_result:
         try:
-            avg = order_result.get('average')
-            filled = order_result.get('filled', 0) or 0
-            cost = order_result.get('cost', 0) or 0
-            if avg and float(avg) > 0 and float(filled) > 0:
-                avg_f = float(avg)
-                filled_f = float(filled)
-                cost_f = float(cost) if cost else avg_f * filled_f
+            avg_f, filled_f, cost_f, status = _추출(order_result)
+            if avg_f > 0 and filled_f > 0 and (status == "closed" or filled_f >= req_qty * 0.999):
                 return avg_f, filled_f, cost_f
         except Exception as e:
             print(f"[체결가 즉시 추출 실패] {e}")
@@ -3756,27 +3829,61 @@ def 체결가_조회(Ticker: str,
     except Exception:
         pass
 
+    last_partial: Optional[Tuple[float, float, float]] = None
     if order_id:
         for attempt in range(1, FILL_FETCH_RETRIES + 1):
             try:
                 time.sleep(FILL_FETCH_DELAY)
                 fetched = bitgetX.fetch_order(order_id, Ticker)
-                if fetched:
-                    avg = fetched.get('average')
-                    filled = fetched.get('filled', 0) or 0
-                    cost = fetched.get('cost', 0) or 0
-                    if avg and float(avg) > 0 and float(filled) > 0:
-                        avg_f = float(avg)
-                        filled_f = float(filled)
-                        cost_f = float(cost) if cost else avg_f * filled_f
+                avg_f, filled_f, cost_f, status = _추출(fetched)
+                if status in final_states:
+                    if avg_f > 0 and filled_f > 0:
+                        if filled_f < req_qty * 0.999:
+                            print(
+                                f"⚠️ [부분 체결] {Ticker} 주문 {order_id} | 주문 {req_qty} / 체결 {filled_f} "
+                                f"(상태={status}, 평균가={avg_f})",
+                                flush=True
+                            )
                         return avg_f, filled_f, cost_f
+                    print(
+                        f"⚠️ [미체결] {Ticker} 주문 {order_id} | 주문 {req_qty} / 체결 0 (상태={status}) → 원장 기록 안 함",
+                        flush=True
+                    )
+                    return float(fallback_price), 0.0, 0.0
+                if avg_f > 0 and filled_f > 0:
+                    last_partial = (avg_f, filled_f, cost_f)
             except Exception as e:
                 if attempt == FILL_FETCH_RETRIES:
                     print(f"[fetch_order 최종 실패 {attempt}/{FILL_FETCH_RETRIES}] {e}")
 
-    # 3단계: fallback (시장가 조회값 사용)
-    print(f"⚠️ 체결가 조회 실패 → fallback 사용 (가격={fallback_price}, 수량={fallback_qty})")
-    return float(fallback_price), float(fallback_qty), float(fallback_price) * float(fallback_qty)
+        # 3단계: 체결 내역(my_trades)에서 같은 주문 ID 합산
+        try:
+            since_ms = int((time.time() - 600) * 1000)
+            trades = bitgetX.fetch_my_trades(Ticker, since=since_ms, limit=100)
+            same = [t for t in (trades or []) if str(t.get('order')) == str(order_id)]
+            if same:
+                q = sum(float(t.get('amount') or 0.0) for t in same)
+                c = sum(float(t.get('cost') or (float(t.get('price') or 0.0) * float(t.get('amount') or 0.0))) for t in same)
+                if q > 0 and c > 0:
+                    return c / q, q, c
+        except Exception as e:
+            print(f"[체결내역 조회 실패] {e}")
+
+        if last_partial is not None:
+            print(f"⚠️ [부분 체결 추정] {Ticker} 주문 {order_id} | 체결 {last_partial[1]} / 주문 {req_qty}", flush=True)
+            return last_partial
+
+    # 4단계: 확인 불가 → 미체결 간주 (시세로 대신 기록하지 않음)
+    msg = (
+        f"⚠️ [체결 확인 불가 → 미체결 간주] {Ticker} 주문 {order_id} | 주문수량 {req_qty} | "
+        f"참고 시세 {fallback_price} — 거래소 포지션과 원장 수량을 확인하세요."
+    )
+    print(msg, flush=True)
+    try:
+        telegram_alert.SendMessage(msg)
+    except Exception:
+        pass
+    return float(fallback_price), 0.0, 0.0
 
 
 def 슬리피지_계산(시장가: float, 체결가: float) -> float:
@@ -3788,6 +3895,47 @@ def 슬리피지_계산(시장가: float, 체결가: float) -> float:
     if 시장가 <= 0:
         return 0.0
     return (체결가 - 시장가) / 시장가 * 100.0
+
+
+_매도_원장컬럼 = (
+    "매도날짜", "매도가", "매도수량", "매도금액", "매도시현재가", "매도슬리피지%",
+    "수수료", "실현손익", "수익률", "누적실현손익", "청산유형",
+)
+
+
+def _부분체결_원장분할(df: pd.DataFrame, idx: Any, 체결수량: float) -> Tuple[pd.DataFrame, float]:
+    """
+    매도 주문이 부분 체결된 경우 원장 행을 분할합니다.
+    - 원래 행(idx): 매수수량/매수금액을 체결 수량 비율만큼으로 줄임 (이후 호출부가 청산 기록)
+    - 잔여 수량: 같은 차수·매수가·매수날짜·매수유형·최고수익률을 이어받은 미청산 행으로 새로 추가
+    [반환] (df, 체결분_매수금액)  — 전량 체결이면 df 그대로, 원래 매수금액 반환
+    """
+    orig_qty = float(df.at[idx, "매수수량"])
+    orig_cost = float(df.at[idx, "매수금액"])
+    fill = float(체결수량 or 0.0)
+    rem_qty = round(orig_qty - fill, 8)
+    if fill <= 0 or orig_qty <= 0 or rem_qty <= max(1e-8, orig_qty * 0.001):
+        return df, orig_cost
+
+    ratio = fill / orig_qty
+    fill_cost = orig_cost * ratio
+    rem_row = df.loc[idx].copy()
+    for col in _매도_원장컬럼:
+        if col in rem_row.index:
+            rem_row[col] = pd.NaT if col == "매도날짜" else (None if col == "청산유형" else float("nan"))
+    rem_row["매수수량"] = rem_qty
+    rem_row["매수금액"] = orig_cost - fill_cost
+
+    df.at[idx, "매수수량"] = fill
+    df.at[idx, "매수금액"] = fill_cost
+
+    new_idx = (int(df.index.max()) + 1) if len(df.index) else 0
+    df = pd.concat([df, pd.DataFrame([rem_row.to_dict()], index=[new_idx])])
+    print(
+        f"✂️ [부분 체결 원장 분할] 차수 {int(df.at[idx, '차수'])} | 체결 {fill} 청산 / 잔여 {rem_qty} 미청산 유지",
+        flush=True
+    )
+    return df, fill_cost
 
 
 # --- 미실현 손익 / 누적실현손익 / 총 수익 체크 함수 ---
@@ -4474,6 +4622,10 @@ def 총수익_체크_및_청산(Ticker: str, 현재가: float) -> bool:
             실제체결가, 실제체결수량, 실제체결금액 = 체결가_조회(
                 Ticker, order_result, fallback_price=현재가, fallback_qty=매수수량
             )
+            if 실제체결수량 <= 0:
+                print(f"⚠️ [전체 청산 - 차수 {차수} 미체결] 원장 기록 생략 (보유 유지)", flush=True)
+                continue
+            df, 매수금액 = _부분체결_원장분할(df, idx, 실제체결수량)
             매도슬리피지 = 슬리피지_계산(현재가, 실제체결가)
 
             매도금액 = 실제체결금액
@@ -5145,6 +5297,9 @@ def 매수실행(Ticker: str, 현재가: float):
         실제체결가, 실제체결수량, 실제체결금액 = 체결가_조회(
             Ticker, order_result, fallback_price=현재가, fallback_qty=수량
         )
+        if 실제체결수량 <= 0:
+            print(f"⚠️ [매수 미체결] {Ticker} 차수 {차수} → 원장 기록 없이 다음 폴링 재시도", flush=True)
+            continue
         매수슬리피지 = 슬리피지_계산(현재가, 실제체결가)
 
         # rebase로 진입했으면 앵커/저점 제거 → 이후 차수는 직전 체결가 기준
@@ -5290,6 +5445,82 @@ def 매수실행(Ticker: str, 현재가: float):
 # 매도 실행 함수
 # ===============================
 _last_riding_peak_sync: Dict[str, float] = {}
+
+# --- 매도 안전장치 상태 (이상 틱 / 하한 가드) ---
+_직전_정상가: Dict[str, float] = {}        # 이상 틱 판정 기준가 (직전 정상 폴링가)
+_이상틱_연속: Dict[str, int] = {}          # 이상 틱 연속 횟수 (같은 가격대 기준)
+_이상틱_후보가: Dict[str, float] = {}       # 연속 판정용 새 가격대 후보
+_보류된_라이딩종료: Dict[str, bool] = {}   # 이상 틱 보류 중 발생한 exit_riding 이월
+_last_spike_log: Dict[str, float] = {}
+_last_floor_guard_alert: Dict[str, float] = {}
+_last_floor_guard_set: Dict[str, str] = {}
+
+
+def _이상틱_판정(Ticker: str, 현재가: float) -> bool:
+    """
+    직전 정상가 대비 ±SPIKE_TICK_PCT 초과 틱이면 True(보류) 반환.
+    같은 이상 가격대가 SPIKE_CONFIRM_TICKS회 연속되면 정상 시세로 인정(기준가 갱신)하고 False 반환.
+    """
+    if SPIKE_TICK_PCT <= 0 or 현재가 <= 0:
+        return False
+    base = float(_직전_정상가.get(Ticker, 0.0) or 0.0)
+    if base <= 0:
+        _직전_정상가[Ticker] = float(현재가)
+        _이상틱_연속[Ticker] = 0
+        return False
+    변동률 = abs(현재가 / base - 1.0) * 100.0
+    if 변동률 <= SPIKE_TICK_PCT:
+        _직전_정상가[Ticker] = float(현재가)
+        _이상틱_연속[Ticker] = 0
+        return False
+    cand = float(_이상틱_후보가.get(Ticker, 0.0) or 0.0)
+    if cand > 0 and abs(현재가 / cand - 1.0) * 100.0 <= SPIKE_TICK_PCT:
+        cnt = int(_이상틱_연속.get(Ticker, 0)) + 1   # 같은 새 가격대 유지
+    else:
+        cnt = 1                                           # 새 가격대 후보 등장 (급등↔급락 널뛰기는 누적 안 됨)
+    _이상틱_후보가[Ticker] = float(현재가)
+    _이상틱_연속[Ticker] = cnt
+    if cnt >= max(1, int(SPIKE_CONFIRM_TICKS)):
+        print(
+            f"✅ [이상 틱 해제] {Ticker} 새 가격대 {현재가:.{PRICE_LOG_DECIMALS}f} {cnt}회 연속 → 정상 시세로 인정 "
+            f"(기준 {base:.{PRICE_LOG_DECIMALS}f}, {변동률:+.2f}%)",
+            flush=True
+        )
+        _직전_정상가[Ticker] = float(현재가)
+        _이상틱_연속[Ticker] = 0
+        return False
+    if time.time() - _last_spike_log.get(Ticker, 0.0) >= 60.0:
+        _last_spike_log[Ticker] = time.time()
+        print(
+            f"⚡ [이상 틱 보류] {Ticker} 현재가 {현재가:.{PRICE_LOG_DECIMALS}f} / 직전 정상가 {base:.{PRICE_LOG_DECIMALS}f} "
+            f"({변동률:.2f}% > {SPIKE_TICK_PCT}%) → 고점 갱신·매도 판정 보류 ({cnt}/{SPIKE_CONFIRM_TICKS})",
+            flush=True
+        )
+    return True
+
+
+def _그리드_매도주문(Ticker: str, 수량: float, 현재가: float, 매수가: float) -> Optional[dict]:
+    """
+    그리드 익절 매도 주문 (reduceOnly).
+    - LIMIT_IOC: 지정가 = max(현재가×(1-MAX_SELL_SLIPPAGE_PCT%), 매수가×(1+MIN_SELL_PROFIT_PCT%))
+                 → 호가 공백 시 낮은 가격 체결 차단, 남는 수량은 즉시 취소
+    - MARKET   : 기존 시장가
+    """
+    if str(SELL_ORDER_MODE).upper() == "LIMIT_IOC":
+        limit_px = 현재가 * (1.0 - float(MAX_SELL_SLIPPAGE_PCT) / 100.0)
+        if MIN_SELL_PROFIT_PCT > 0 and 매수가 > 0:
+            limit_px = max(limit_px, 매수가 * (1.0 + float(MIN_SELL_PROFIT_PCT) / 100.0))
+        try:
+            limit_px = float(bitgetX.price_to_precision(Ticker, limit_px))
+        except Exception:
+            pass
+        return bitgetX.create_order(
+            Ticker, "limit", "sell", 수량, limit_px,
+            params={"reduceOnly": True, "timeInForce": "IOC"}
+        )
+    return bitgetX.create_market_sell_order(
+        symbol=Ticker, amount=수량, params={"reduceOnly": True}
+    )
 _processed_manual_cmd_ids: Dict[str, float] = {}
 _pending_manual_cmds_by_ticker: Dict[str, List[Dict[str, Any]]] = {}
 
@@ -5315,15 +5546,25 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
     - 한 폴링에서 여러 차수가 동시에 청산될 수 있음
     - 반환값: 매도 발생 시 True (이번 폴링에서 매수는 스킵)
     """
-    file_name = trade_config[Ticker]["file_name"]
-    df = 매매기록불러오기(file_name)
     if 현재가 <= 0:
         return False
+
+    # [이상 틱 보류] ±SPIKE_TICK_PCT 초과 틱에서는 고점 갱신·매도 판정을 하지 않음
+    if _이상틱_판정(Ticker, 현재가):
+        if exit_riding:
+            _보류된_라이딩종료[Ticker] = True  # 다음 정상 틱에서 라이딩 종료 처리 이어서 실행
+        return False
+    if _보류된_라이딩종료.pop(Ticker, False) and riding_mode is None:
+        exit_riding = True
+
+    file_name = trade_config[Ticker]["file_name"]
+    df = 매매기록불러오기(file_name)
 
     미청산 = df[df["매도날짜"].isnull()]
     if 미청산.empty:
         return False
 
+    하한가드_차단: List[str] = []
     청산된_차수_수 = 0
     총실현손익 = 0.0
     총수익률합 = 0.0
@@ -5426,6 +5667,11 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             목표가 = 매수가 * (1 + float(config["매도간격"]) / 100.0)
             매도조건 = 현재가 >= 목표가
 
+        # [매도 하한 가드] 본전(+MIN_SELL_PROFIT_PCT) 미만에서는 보존/트레일링 매도 금지 → 보유 유지 (고점 기록은 유지)
+        if 매도조건 and MIN_SELL_PROFIT_PCT > 0 and 현재수익률 < MIN_SELL_PROFIT_PCT:
+            매도조건 = False
+            하한가드_차단.append(f"{차수}차({현재수익률:+.2f}%)")
+
         if not 매도조건:
             continue
 
@@ -5475,9 +5721,7 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
             continue
 
         try:
-            order_result = bitgetX.create_market_sell_order(
-                symbol=Ticker, amount=매수수량, params={"reduceOnly": True}
-            )
+            order_result = _그리드_매도주문(Ticker, 매수수량, 현재가, 매수가)
         except Exception as e:
             print(f"[매도 주문 실패] {e}")
             continue
@@ -5485,6 +5729,11 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
         실제체결가, 실제체결수량, 실제체결금액 = 체결가_조회(
             Ticker, order_result, fallback_price=현재가, fallback_qty=매수수량
         )
+        if 실제체결수량 <= 0:
+            # 미체결(IOC 취소 등): 원장 기록 없이 보유 유지, 다음 폴링에서 재판정
+            print(f"⏸️ [매도 미체결] {Ticker} 차수 {차수} → 원장 기록 없이 보유 유지", flush=True)
+            continue
+        df, 매수금액 = _부분체결_원장분할(df, idx, 실제체결수량)
         매도슬리피지 = 슬리피지_계산(현재가, 실제체결가)
 
         매도금액 = 실제체결금액
@@ -5618,6 +5867,26 @@ def 매도실행(Ticker: str, 현재가: float, riding_mode: str = None, exit_ri
                 공백복원_종료_미매도차수_점검(Ticker, 사유=사유, 현재가=현재가)
         except Exception as e:
             print(f"⚠️ [공백 복원 매도 연동 오류] {e}", flush=True)
+
+    if 하한가드_차단:
+        guard_msg = (
+            f"🛡️ [매도 하한 가드] {Ticker} {len(하한가드_차단)}개 차수 보유 유지 "
+            f"(현재가 {현재가:.{PRICE_LOG_DECIMALS}f}, 하한 +{MIN_SELL_PROFIT_PCT}%): {', '.join(하한가드_차단)}"
+        )
+        # 차단 차수 구성이 바뀔 때만 텔레그램 1회, 콘솔은 10분 간격 (장기 보유 시 스팸 방지)
+        guard_key = ",".join(s.split("(")[0] for s in 하한가드_차단)
+        구성변경 = _last_floor_guard_set.get(Ticker) != guard_key
+        if 구성변경 or time.time() - _last_floor_guard_alert.get(Ticker, 0.0) >= 600.0:
+            _last_floor_guard_alert[Ticker] = time.time()
+            print(guard_msg, flush=True)
+        if 구성변경:
+            _last_floor_guard_set[Ticker] = guard_key
+            try:
+                telegram_alert.SendMessage(guard_msg)
+            except Exception:
+                pass
+    else:
+        _last_floor_guard_set.pop(Ticker, None)
 
     if 미저장_고점변경:
         매매기록저장(df, file_name)
@@ -6271,6 +6540,10 @@ def 라이딩_수동매도_처리(Ticker: str, 현재가: float, 라이딩_중: 
             실제체결가, 실제체결수량, 실제체결금액 = 체결가_조회(
                 Ticker, order_result, fallback_price=현재가, fallback_qty=매수수량
             )
+            if 실제체결수량 <= 0:
+                print(f"⚠️ [수동 매도 미체결 - 차수 {차수}] 원장 기록 생략 (보유 유지)", flush=True)
+                continue
+            df, 매수금액 = _부분체결_원장분할(df, idx, 실제체결수량)
             매도슬리피지 = 슬리피지_계산(현재가, 실제체결가)
             매도금액 = 실제체결금액
             수수료 = 매도금액 * 수수료율
@@ -7236,6 +7509,10 @@ def main_loop():
         print(f"   - 트레일링 매도: 1차보존 +{TRAIL_STAGE1_PCT}% / 2차활성 +{TRAIL_STAGE2_PCT}% (고점 -{TRAIL_DISTANCE_PCT}%)")
     else:
         print(f"   - 트레일링 매도: 비활성 (고정 매도간격)")
+    print(
+        f"   - 매도 안전장치: 하한 +{MIN_SELL_PROFIT_PCT}% | 이상틱 ±{SPIKE_TICK_PCT}% ({SPIKE_CONFIRM_TICKS}틱 확인) | "
+        f"주문 {SELL_ORDER_MODE} (슬리피지 한도 {MAX_SELL_SLIPPAGE_PCT}%) | 미체결 원장기록 차단"
+    )
     if BUY_COOLDOWN_ENABLE:
         print(
             f"   - 매수 쿨링: {BUY_COOLDOWN_WINDOW_SEC // 60}분 내 "
